@@ -1,0 +1,1125 @@
+{
+  "type": "excalidraw",
+  "version": 2,
+  "source": "https://excalidraw.com",
+  "elements": [
+    {
+      "type": "text",
+      "id": "title",
+      "x": 0.0,
+      "y": 0,
+      "width": 824.32,
+      "height": 40.0,
+      "text": "From the teacher's TDs to my graded repository",
+      "originalText": "From the teacher's TDs to my graded repository",
+      "fontSize": 32,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "rectangle",
+      "id": "clone",
+      "x": 63.160000000000025,
+      "y": 238.5,
+      "width": 698,
+      "height": 272.0,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "transparent",
+      "strokeColor": "#adb5bd",
+      "strokeStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "boundElements": [
+        {
+          "id": "upstream--clone",
+          "type": "arrow"
+        },
+        {
+          "id": "clone--mine",
+          "type": "arrow"
+        }
+      ]
+    },
+    {
+      "type": "rectangle",
+      "id": "upstream",
+      "x": 262.16,
+      "y": 104.0,
+      "width": 300,
+      "height": 80,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#a5d8ff",
+      "strokeColor": "#1864ab",
+      "fillStyle": "solid",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "groupIds": [
+        "g-upstream"
+      ],
+      "boundElements": [
+        {
+          "id": "upstream--clone",
+          "type": "arrow"
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "id": "upstream-name",
+      "x": 316.96000000000004,
+      "y": 118.5,
+      "width": 190.4,
+      "height": 25.0,
+      "text": "Teacher's TD repo",
+      "originalText": "Teacher's TD repo",
+      "fontSize": 20,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-upstream"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "text",
+      "id": "upstream-detail",
+      "x": 313.6,
+      "y": 149.5,
+      "width": 197.12,
+      "height": 20.0,
+      "text": "one new TD per session",
+      "originalText": "one new TD per session",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-upstream"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "ellipse",
+      "id": "upstream-badge",
+      "x": 248.16000000000003,
+      "y": 90.0,
+      "width": 34,
+      "height": 34,
+      "backgroundColor": "#ffffff",
+      "fillStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "groupIds": [
+        "g-upstream"
+      ]
+    },
+    {
+      "type": "image",
+      "id": "upstream-icon",
+      "x": 254.16000000000003,
+      "y": 96.0,
+      "width": 22,
+      "height": 22,
+      "fileId": "brand-github",
+      "status": "saved",
+      "scale": [
+        1,
+        1
+      ],
+      "groupIds": [
+        "g-upstream"
+      ]
+    },
+    {
+      "type": "rectangle",
+      "id": "tds",
+      "x": 87.16000000000003,
+      "y": 296.5,
+      "width": 300,
+      "height": 80,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#b2f2bb",
+      "strokeColor": "#2b8a3e",
+      "fillStyle": "solid",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "groupIds": [
+        "g-tds"
+      ],
+      "boundElements": []
+    },
+    {
+      "type": "text",
+      "id": "tds-name",
+      "x": 169.96000000000004,
+      "y": 311.0,
+      "width": 134.4,
+      "height": 25.0,
+      "text": "TD notebooks",
+      "originalText": "TD notebooks",
+      "fontSize": 20,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-tds"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "text",
+      "id": "tds-detail",
+      "x": 138.60000000000002,
+      "y": 342.0,
+      "width": 197.12,
+      "height": 20.0,
+      "text": "tp1 to tp6, my answers",
+      "originalText": "tp1 to tp6, my answers",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-tds"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "ellipse",
+      "id": "tds-badge",
+      "x": 73.16000000000003,
+      "y": 282.5,
+      "width": 34,
+      "height": 34,
+      "backgroundColor": "#ffffff",
+      "fillStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "groupIds": [
+        "g-tds"
+      ]
+    },
+    {
+      "type": "image",
+      "id": "tds-icon",
+      "x": 79.16000000000003,
+      "y": 288.5,
+      "width": 22,
+      "height": 22,
+      "fileId": "notebook",
+      "status": "saved",
+      "scale": [
+        1,
+        1
+      ],
+      "groupIds": [
+        "g-tds"
+      ]
+    },
+    {
+      "type": "rectangle",
+      "id": "outils",
+      "x": 437.16,
+      "y": 296.5,
+      "width": 300,
+      "height": 80,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#a5d8ff",
+      "strokeColor": "#1864ab",
+      "fillStyle": "solid",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "groupIds": [
+        "g-outils"
+      ],
+      "boundElements": []
+    },
+    {
+      "type": "text",
+      "id": "outils-name",
+      "x": 547.96,
+      "y": 311.0,
+      "width": 78.4,
+      "height": 25.0,
+      "text": "outils/",
+      "originalText": "outils/",
+      "fontSize": 20,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-outils"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "text",
+      "id": "outils-detail",
+      "x": 466.2,
+      "y": 342.0,
+      "width": 241.92000000000002,
+      "height": 20.0,
+      "text": "provided code, never edited",
+      "originalText": "provided code, never edited",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-outils"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "ellipse",
+      "id": "outils-badge",
+      "x": 423.16,
+      "y": 282.5,
+      "width": 34,
+      "height": 34,
+      "backgroundColor": "#ffffff",
+      "fillStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "groupIds": [
+        "g-outils"
+      ]
+    },
+    {
+      "type": "image",
+      "id": "outils-icon",
+      "x": 429.16,
+      "y": 288.5,
+      "width": 22,
+      "height": 22,
+      "fileId": "folder",
+      "status": "saved",
+      "scale": [
+        1,
+        1
+      ],
+      "groupIds": [
+        "g-outils"
+      ]
+    },
+    {
+      "type": "rectangle",
+      "id": "projet",
+      "x": 87.16000000000003,
+      "y": 406.5,
+      "width": 300,
+      "height": 80,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#b2f2bb",
+      "strokeColor": "#2b8a3e",
+      "fillStyle": "solid",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "groupIds": [
+        "g-projet"
+      ],
+      "boundElements": []
+    },
+    {
+      "type": "text",
+      "id": "projet-name",
+      "x": 197.96000000000004,
+      "y": 421.0,
+      "width": 78.4,
+      "height": 25.0,
+      "text": "projet/",
+      "originalText": "projet/",
+      "fontSize": 20,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-projet"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "text",
+      "id": "projet-detail",
+      "x": 134.12,
+      "y": 452.0,
+      "width": 206.08,
+      "height": 20.0,
+      "text": "briques, README, report",
+      "originalText": "briques, README, report",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-projet"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "ellipse",
+      "id": "projet-badge",
+      "x": 73.16000000000003,
+      "y": 392.5,
+      "width": 34,
+      "height": 34,
+      "backgroundColor": "#ffffff",
+      "fillStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "groupIds": [
+        "g-projet"
+      ]
+    },
+    {
+      "type": "image",
+      "id": "projet-icon",
+      "x": 79.16000000000003,
+      "y": 398.5,
+      "width": 22,
+      "height": 22,
+      "fileId": "microscope",
+      "status": "saved",
+      "scale": [
+        1,
+        1
+      ],
+      "groupIds": [
+        "g-projet"
+      ]
+    },
+    {
+      "type": "rectangle",
+      "id": "venv",
+      "x": 437.16,
+      "y": 406.5,
+      "width": 300,
+      "height": 80,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#f1f3f5",
+      "strokeColor": "#495057",
+      "fillStyle": "solid",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "groupIds": [
+        "g-venv"
+      ],
+      "boundElements": []
+    },
+    {
+      "type": "text",
+      "id": "venv-name",
+      "x": 553.56,
+      "y": 421.0,
+      "width": 67.2,
+      "height": 25.0,
+      "text": ".venv/",
+      "originalText": ".venv/",
+      "fontSize": 20,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-venv"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "text",
+      "id": "venv-detail",
+      "x": 497.56,
+      "y": 452.0,
+      "width": 179.20000000000002,
+      "height": 20.0,
+      "text": "uv sync, Python 3.13",
+      "originalText": "uv sync, Python 3.13",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-venv"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "ellipse",
+      "id": "venv-badge",
+      "x": 423.16,
+      "y": 392.5,
+      "width": 34,
+      "height": 34,
+      "backgroundColor": "#ffffff",
+      "fillStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "groupIds": [
+        "g-venv"
+      ]
+    },
+    {
+      "type": "image",
+      "id": "venv-icon",
+      "x": 429.16,
+      "y": 398.5,
+      "width": 22,
+      "height": 22,
+      "fileId": "package",
+      "status": "saved",
+      "scale": [
+        1,
+        1
+      ],
+      "groupIds": [
+        "g-venv"
+      ]
+    },
+    {
+      "type": "text",
+      "id": "clone-label",
+      "x": 79.16000000000003,
+      "y": 248.5,
+      "width": 277.76000000000005,
+      "height": 20.0,
+      "text": "ING3_IAA_GB_DLA, my local clone",
+      "originalText": "ING3_IAA_GB_DLA, my local clone",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "rectangle",
+      "id": "mine",
+      "x": 87.16000000000003,
+      "y": 566.0,
+      "width": 300,
+      "height": 80,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#b2f2bb",
+      "strokeColor": "#2b8a3e",
+      "fillStyle": "solid",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "groupIds": [
+        "g-mine"
+      ],
+      "boundElements": [
+        {
+          "id": "clone--mine",
+          "type": "arrow"
+        },
+        {
+          "id": "mine--teacher",
+          "type": "arrow"
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "id": "mine-name",
+      "x": 153.16000000000003,
+      "y": 580.5,
+      "width": 168.00000000000003,
+      "height": 25.0,
+      "text": "My private repo",
+      "originalText": "My private repo",
+      "fontSize": 20,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-mine"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "text",
+      "id": "mine-detail",
+      "x": 138.60000000000002,
+      "y": 611.5,
+      "width": 197.12,
+      "height": 20.0,
+      "text": "one commit per session",
+      "originalText": "one commit per session",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-mine"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "ellipse",
+      "id": "mine-badge",
+      "x": 73.16000000000003,
+      "y": 552.0,
+      "width": 34,
+      "height": 34,
+      "backgroundColor": "#ffffff",
+      "fillStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "groupIds": [
+        "g-mine"
+      ]
+    },
+    {
+      "type": "image",
+      "id": "mine-icon",
+      "x": 79.16000000000003,
+      "y": 558.0,
+      "width": 22,
+      "height": 22,
+      "fileId": "lock",
+      "status": "saved",
+      "scale": [
+        1,
+        1
+      ],
+      "groupIds": [
+        "g-mine"
+      ]
+    },
+    {
+      "type": "rectangle",
+      "id": "teacher",
+      "x": 437.16,
+      "y": 566.0,
+      "width": 300,
+      "height": 80,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#a5d8ff",
+      "strokeColor": "#1864ab",
+      "fillStyle": "solid",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "groupIds": [
+        "g-teacher"
+      ],
+      "boundElements": [
+        {
+          "id": "mine--teacher",
+          "type": "arrow"
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "id": "teacher-name",
+      "x": 547.96,
+      "y": 580.5,
+      "width": 78.4,
+      "height": 25.0,
+      "text": "Teacher",
+      "originalText": "Teacher",
+      "fontSize": 20,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-teacher"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "text",
+      "id": "teacher-detail",
+      "x": 484.12,
+      "y": 611.5,
+      "width": 206.08,
+      "height": 20.0,
+      "text": "grades code and history",
+      "originalText": "grades code and history",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": [
+        "g-teacher"
+      ],
+      "textAlign": "center"
+    },
+    {
+      "type": "ellipse",
+      "id": "teacher-badge",
+      "x": 423.16,
+      "y": 552.0,
+      "width": 34,
+      "height": 34,
+      "backgroundColor": "#ffffff",
+      "fillStyle": "solid",
+      "strokeWidth": 1,
+      "roughness": 1,
+      "groupIds": [
+        "g-teacher"
+      ]
+    },
+    {
+      "type": "image",
+      "id": "teacher-icon",
+      "x": 429.16,
+      "y": 558.0,
+      "width": 22,
+      "height": 22,
+      "fileId": "school",
+      "status": "saved",
+      "scale": [
+        1,
+        1
+      ],
+      "groupIds": [
+        "g-teacher"
+      ]
+    },
+    {
+      "type": "arrow",
+      "id": "upstream--clone",
+      "x": 412.16,
+      "y": 184.0,
+      "width": 0.0,
+      "height": 54.5,
+      "points": [
+        [
+          0.0,
+          0
+        ],
+        [
+          0.0,
+          54.5
+        ]
+      ],
+      "strokeColor": "#495057",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "roundness": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "upstream",
+        "fixedPoint": [
+          0.5,
+          1.0
+        ],
+        "focus": 0,
+        "gap": 4
+      },
+      "endBinding": {
+        "elementId": "clone",
+        "fixedPoint": [
+          0.5,
+          0.0
+        ],
+        "focus": 0,
+        "gap": 4
+      },
+      "boundElements": []
+    },
+    {
+      "type": "text",
+      "id": "upstream--clone-label",
+      "x": 432.16,
+      "y": 201.25,
+      "width": 134.4,
+      "height": 20.0,
+      "text": "merge from prof",
+      "originalText": "merge from prof",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "arrow",
+      "id": "clone--mine",
+      "x": 237.16000000000003,
+      "y": 510.5,
+      "width": 0.0,
+      "height": 55.5,
+      "points": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          55.5
+        ]
+      ],
+      "strokeColor": "#495057",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "roundness": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "clone",
+        "fixedPoint": [
+          0.2492836676217765,
+          1.0
+        ],
+        "focus": 0,
+        "gap": 4
+      },
+      "endBinding": {
+        "elementId": "mine",
+        "fixedPoint": [
+          0.5,
+          0.0
+        ],
+        "focus": 0,
+        "gap": 4
+      },
+      "boundElements": []
+    },
+    {
+      "type": "text",
+      "id": "clone--mine-label",
+      "x": 257.16,
+      "y": 528.25,
+      "width": 125.44000000000001,
+      "height": 20.0,
+      "text": "push to origin",
+      "originalText": "push to origin",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#495057",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "arrow",
+      "id": "mine--teacher",
+      "x": 387.16,
+      "y": 606.0,
+      "width": 50,
+      "height": 0.0,
+      "points": [
+        [
+          0,
+          0.0
+        ],
+        [
+          50,
+          0.0
+        ]
+      ],
+      "strokeColor": "#495057",
+      "strokeStyle": "dashed",
+      "roughness": 1,
+      "roundness": null,
+      "endArrowhead": "arrow",
+      "startBinding": {
+        "elementId": "mine",
+        "fixedPoint": [
+          1.0,
+          0.5
+        ],
+        "focus": 0,
+        "gap": 4
+      },
+      "endBinding": {
+        "elementId": "teacher",
+        "fixedPoint": [
+          0.0,
+          0.5
+        ],
+        "focus": 0,
+        "gap": 4
+      },
+      "boundElements": []
+    },
+    {
+      "type": "line",
+      "id": "legend-rule",
+      "x": 0,
+      "y": 672.0,
+      "width": 824.32,
+      "height": 0,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          824.32,
+          0
+        ]
+      ],
+      "strokeColor": "#adb5bd",
+      "strokeWidth": 1,
+      "roughness": 1
+    },
+    {
+      "type": "text",
+      "id": "legend-title",
+      "x": 43.173333333333346,
+      "y": 696.0,
+      "width": 73.92,
+      "height": 27.5,
+      "text": "Legend",
+      "originalText": "Legend",
+      "fontSize": 22,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "rectangle",
+      "id": "legend-1",
+      "x": 43.173333333333346,
+      "y": 740.0,
+      "width": 32,
+      "height": 22,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#a5d8ff",
+      "strokeColor": "#1864ab",
+      "fillStyle": "solid",
+      "roughness": 1
+    },
+    {
+      "type": "text",
+      "id": "legend-1-text",
+      "x": 103.17333333333335,
+      "y": 741.0,
+      "width": 125.44000000000001,
+      "height": 20.0,
+      "text": "Teacher's side",
+      "originalText": "Teacher's side",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "rectangle",
+      "id": "legend-2",
+      "x": 314.96000000000004,
+      "y": 740.0,
+      "width": 32,
+      "height": 22,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#b2f2bb",
+      "strokeColor": "#2b8a3e",
+      "fillStyle": "solid",
+      "roughness": 1
+    },
+    {
+      "type": "text",
+      "id": "legend-2-text",
+      "x": 374.96000000000004,
+      "y": 741.0,
+      "width": 62.720000000000006,
+      "height": 20.0,
+      "text": "My work",
+      "originalText": "My work",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "rectangle",
+      "id": "legend-3",
+      "x": 524.0266666666666,
+      "y": 740.0,
+      "width": 32,
+      "height": 22,
+      "roundness": {
+        "type": 3
+      },
+      "backgroundColor": "#f1f3f5",
+      "strokeColor": "#495057",
+      "fillStyle": "solid",
+      "roughness": 1
+    },
+    {
+      "type": "text",
+      "id": "legend-3-text",
+      "x": 584.0266666666666,
+      "y": 741.0,
+      "width": 197.12,
+      "height": 20.0,
+      "text": "Local only, not pushed",
+      "originalText": "Local only, not pushed",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "arrow",
+      "id": "legend-4",
+      "x": 43.173333333333346,
+      "y": 787.0,
+      "width": 48,
+      "height": 0,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          48,
+          0
+        ]
+      ],
+      "strokeColor": "#495057",
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "endArrowhead": "arrow"
+    },
+    {
+      "type": "text",
+      "id": "legend-4-text",
+      "x": 103.17333333333335,
+      "y": 777.0,
+      "width": 107.52000000000001,
+      "height": 20.0,
+      "text": "Git transfer",
+      "originalText": "Git transfer",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    },
+    {
+      "type": "arrow",
+      "id": "legend-5",
+      "x": 314.96000000000004,
+      "y": 787.0,
+      "width": 48,
+      "height": 0,
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          48,
+          0
+        ]
+      ],
+      "strokeColor": "#495057",
+      "strokeStyle": "dashed",
+      "roughness": 1,
+      "endArrowhead": "arrow"
+    },
+    {
+      "type": "text",
+      "id": "legend-5-text",
+      "x": 374.96000000000004,
+      "y": 777.0,
+      "width": 53.760000000000005,
+      "height": 20.0,
+      "text": "Review",
+      "originalText": "Review",
+      "fontSize": 16,
+      "fontFamily": 5,
+      "strokeColor": "#1e1e1e",
+      "roughness": 1,
+      "autoResize": true,
+      "groupIds": []
+    }
+  ],
+  "appState": {
+    "viewBackgroundColor": "#ffffff"
+  },
+  "files": {
+    "brand-github": {
+      "mimeType": "image/svg+xml",
+      "id": "brand-github",
+      "created": 0,
+      "dataURL": "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB3aWR0aD0iMjQiCiAgaGVpZ2h0PSIyNCIKICB2aWV3Qm94PSIwIDAgMjQgMjQiCiAgZmlsbD0ibm9uZSIKICBzdHJva2U9IiMxZTFlMWUiCiAgc3Ryb2tlLXdpZHRoPSIyIgogIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIKICBzdHJva2UtbGluZWpvaW49InJvdW5kIgogIGNsYXNzPSJpY29uIGljb24tdGFibGVyIGljb25zLXRhYmxlci1vdXRsaW5lIGljb24tdGFibGVyLWJyYW5kLWdpdGh1YiIKPgogIDxwYXRoIHN0cm9rZT0ibm9uZSIgZD0iTTAgMGgyNHYyNEgweiIgZmlsbD0ibm9uZSIgLz4KICA8cGF0aCBkPSJNOSAxOWMtNC4zIDEuNCAtNC4zIC0yLjUgLTYgLTNtMTIgNXYtMy41YzAgLTEgLjEgLTEuNCAtLjUgLTJjMi44IC0uMyA1LjUgLTEuNCA1LjUgLTZhNC42IDQuNiAwIDAgMCAtMS4zIC0zLjJhNC4yIDQuMiAwIDAgMCAtLjEgLTMuMnMtMS4xIC0uMyAtMy41IDEuM2ExMi4zIDEyLjMgMCAwIDAgLTYuMiAwYy0yLjQgLTEuNiAtMy41IC0xLjMgLTMuNSAtMS4zYTQuMiA0LjIgMCAwIDAgLS4xIDMuMmE0LjYgNC42IDAgMCAwIC0xLjMgMy4yYzAgNC42IDIuNyA1LjcgNS41IDZjLS42IC42IC0uNiAxLjIgLS41IDJ2My41IiAvPgo8L3N2Zz4="
+    },
+    "notebook": {
+      "mimeType": "image/svg+xml",
+      "id": "notebook",
+      "created": 0,
+      "dataURL": "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB3aWR0aD0iMjQiCiAgaGVpZ2h0PSIyNCIKICB2aWV3Qm94PSIwIDAgMjQgMjQiCiAgZmlsbD0ibm9uZSIKICBzdHJva2U9IiMxZTFlMWUiCiAgc3Ryb2tlLXdpZHRoPSIyIgogIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIKICBzdHJva2UtbGluZWpvaW49InJvdW5kIgogIGNsYXNzPSJpY29uIGljb24tdGFibGVyIGljb25zLXRhYmxlci1vdXRsaW5lIGljb24tdGFibGVyLW5vdGVib29rIgo+CiAgPHBhdGggc3Ryb2tlPSJub25lIiBkPSJNMCAwaDI0djI0SDB6IiBmaWxsPSJub25lIiAvPgogIDxwYXRoIGQ9Ik02IDRoMTFhMiAyIDAgMCAxIDIgMnYxMmEyIDIgMCAwIDEgLTIgMmgtMTFhMSAxIDAgMCAxIC0xIC0xdi0xNGExIDEgMCAwIDEgMSAtMW0zIDB2MTgiIC8+CiAgPHBhdGggZD0iTTEzIDhsMiAwIiAvPgogIDxwYXRoIGQ9Ik0xMyAxMmwyIDAiIC8+Cjwvc3ZnPg=="
+    },
+    "folder": {
+      "mimeType": "image/svg+xml",
+      "id": "folder",
+      "created": 0,
+      "dataURL": "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB3aWR0aD0iMjQiCiAgaGVpZ2h0PSIyNCIKICB2aWV3Qm94PSIwIDAgMjQgMjQiCiAgZmlsbD0ibm9uZSIKICBzdHJva2U9IiMxZTFlMWUiCiAgc3Ryb2tlLXdpZHRoPSIyIgogIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIKICBzdHJva2UtbGluZWpvaW49InJvdW5kIgogIGNsYXNzPSJpY29uIGljb24tdGFibGVyIGljb25zLXRhYmxlci1vdXRsaW5lIGljb24tdGFibGVyLWZvbGRlciIKPgogIDxwYXRoIHN0cm9rZT0ibm9uZSIgZD0iTTAgMGgyNHYyNEgweiIgZmlsbD0ibm9uZSIgLz4KICA8cGF0aCBkPSJNNSA0aDRsMyAzaDdhMiAyIDAgMCAxIDIgMnY4YTIgMiAwIDAgMSAtMiAyaC0xNGEyIDIgMCAwIDEgLTIgLTJ2LTExYTIgMiAwIDAgMSAyIC0yIiAvPgo8L3N2Zz4="
+    },
+    "microscope": {
+      "mimeType": "image/svg+xml",
+      "id": "microscope",
+      "created": 0,
+      "dataURL": "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB3aWR0aD0iMjQiCiAgaGVpZ2h0PSIyNCIKICB2aWV3Qm94PSIwIDAgMjQgMjQiCiAgZmlsbD0ibm9uZSIKICBzdHJva2U9IiMxZTFlMWUiCiAgc3Ryb2tlLXdpZHRoPSIyIgogIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIKICBzdHJva2UtbGluZWpvaW49InJvdW5kIgogIGNsYXNzPSJpY29uIGljb24tdGFibGVyIGljb25zLXRhYmxlci1vdXRsaW5lIGljb24tdGFibGVyLW1pY3Jvc2NvcGUiCj4KICA8cGF0aCBzdHJva2U9Im5vbmUiIGQ9Ik0wIDBoMjR2MjRIMHoiIGZpbGw9Im5vbmUiIC8+CiAgPHBhdGggZD0iTTUgMjFoMTQiIC8+CiAgPHBhdGggZD0iTTYgMThoMiIgLz4KICA8cGF0aCBkPSJNNyAxOHYzIiAvPgogIDxwYXRoIGQ9Ik05IDExbDMgM2w2IC02bC0zIC0zbC02IDYiIC8+CiAgPHBhdGggZD0iTTEwLjUgMTIuNWwtMS41IDEuNSIgLz4KICA8cGF0aCBkPSJNMTcgM2wzIDMiIC8+CiAgPHBhdGggZD0iTTEyIDIxYTYgNiAwIDAgMCAzLjcxNSAtMTAuNzEyIiAvPgo8L3N2Zz4="
+    },
+    "package": {
+      "mimeType": "image/svg+xml",
+      "id": "package",
+      "created": 0,
+      "dataURL": "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB3aWR0aD0iMjQiCiAgaGVpZ2h0PSIyNCIKICB2aWV3Qm94PSIwIDAgMjQgMjQiCiAgZmlsbD0ibm9uZSIKICBzdHJva2U9IiMxZTFlMWUiCiAgc3Ryb2tlLXdpZHRoPSIyIgogIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIKICBzdHJva2UtbGluZWpvaW49InJvdW5kIgogIGNsYXNzPSJpY29uIGljb24tdGFibGVyIGljb25zLXRhYmxlci1vdXRsaW5lIGljb24tdGFibGVyLXBhY2thZ2UiCj4KICA8cGF0aCBzdHJva2U9Im5vbmUiIGQ9Ik0wIDBoMjR2MjRIMHoiIGZpbGw9Im5vbmUiIC8+CiAgPHBhdGggZD0iTTEyIDNsOCA0LjVsMCA5bC04IDQuNWwtOCAtNC41bDAgLTlsOCAtNC41IiAvPgogIDxwYXRoIGQ9Ik0xMiAxMmw4IC00LjUiIC8+CiAgPHBhdGggZD0iTTEyIDEybDAgOSIgLz4KICA8cGF0aCBkPSJNMTIgMTJsLTggLTQuNSIgLz4KICA8cGF0aCBkPSJNMTYgNS4yNWwtOCA0LjUiIC8+Cjwvc3ZnPg=="
+    },
+    "lock": {
+      "mimeType": "image/svg+xml",
+      "id": "lock",
+      "created": 0,
+      "dataURL": "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB3aWR0aD0iMjQiCiAgaGVpZ2h0PSIyNCIKICB2aWV3Qm94PSIwIDAgMjQgMjQiCiAgZmlsbD0ibm9uZSIKICBzdHJva2U9IiMxZTFlMWUiCiAgc3Ryb2tlLXdpZHRoPSIyIgogIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIKICBzdHJva2UtbGluZWpvaW49InJvdW5kIgogIGNsYXNzPSJpY29uIGljb24tdGFibGVyIGljb25zLXRhYmxlci1vdXRsaW5lIGljb24tdGFibGVyLWxvY2siCj4KICA8cGF0aCBzdHJva2U9Im5vbmUiIGQ9Ik0wIDBoMjR2MjRIMHoiIGZpbGw9Im5vbmUiIC8+CiAgPHBhdGggZD0iTTUgMTNhMiAyIDAgMCAxIDIgLTJoMTBhMiAyIDAgMCAxIDIgMnY2YTIgMiAwIDAgMSAtMiAyaC0xMGEyIDIgMCAwIDEgLTIgLTJ2LTYiIC8+CiAgPHBhdGggZD0iTTExIDE2YTEgMSAwIDEgMCAyIDBhMSAxIDAgMCAwIC0yIDAiIC8+CiAgPHBhdGggZD0iTTggMTF2LTRhNCA0IDAgMSAxIDggMHY0IiAvPgo8L3N2Zz4="
+    },
+    "school": {
+      "mimeType": "image/svg+xml",
+      "id": "school",
+      "created": 0,
+      "dataURL": "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB3aWR0aD0iMjQiCiAgaGVpZ2h0PSIyNCIKICB2aWV3Qm94PSIwIDAgMjQgMjQiCiAgZmlsbD0ibm9uZSIKICBzdHJva2U9IiMxZTFlMWUiCiAgc3Ryb2tlLXdpZHRoPSIyIgogIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIKICBzdHJva2UtbGluZWpvaW49InJvdW5kIgogIGNsYXNzPSJpY29uIGljb24tdGFibGVyIGljb25zLXRhYmxlci1vdXRsaW5lIGljb24tdGFibGVyLXNjaG9vbCIKPgogIDxwYXRoIHN0cm9rZT0ibm9uZSIgZD0iTTAgMGgyNHYyNEgweiIgZmlsbD0ibm9uZSIgLz4KICA8cGF0aCBkPSJNMjIgOWwtMTAgLTRsLTEwIDRsMTAgNGwxMCAtNHY2IiAvPgogIDxwYXRoIGQ9Ik02IDEwLjZ2NS40YTYgMyAwIDAgMCAxMiAwdi01LjQiIC8+Cjwvc3ZnPg=="
+    }
+  }
+}
