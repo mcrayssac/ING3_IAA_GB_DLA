@@ -1,6 +1,6 @@
 import marimo
 
-__generated_with = "0.25.0"
+__generated_with = "0.25.1"
 app = marimo.App(
     width="medium",
     app_title="TD 1 - Vision avancée et transfer learning",
@@ -372,14 +372,261 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(time, torch):
+    def mesurer_etape2(modeles, images, transfo, categories, n_passes=30, fils=None):
+        """Pour chaque image et chaque modèle, je renvoie les trois premières classes avec leur probabilité,
+        les probabilités des 1000 classes et les temps de n_passes prédictions en millisecondes, avec fils
+        fils de calcul si fils est donné."""
+        fils_avant = torch.get_num_threads()
+        if fils:
+            torch.set_num_threads(fils)
+        mesures = {}
+        try:
+            for nom_img, img in images.items():
+                x = transfo(img.convert("RGB"))[None]
+                for nom_m, m in modeles.items():
+                    with torch.no_grad():
+                        m(x)  # passe d'échauffement, ignorée
+                        temps = []
+                        for _ in range(n_passes):
+                            t = time.perf_counter()
+                            p = m(x).softmax(-1)[0]
+                            temps.append((time.perf_counter() - t) * 1000)
+                    top = p.topk(3)
+                    mesures[nom_img, nom_m] = {
+                        "top3": [(categories[i], v) for v, i in zip(top.values.tolist(), top.indices.tolist())],
+                        "temps_ms": temps,
+                        "probas": p,
+                    }
+        finally:
+            torch.set_num_threads(fils_avant)  # réglage par défaut restauré
+        return mesures
+
+    return (mesurer_etape2,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(categories, images_exemple, mesurer_etape2, modeles_imagenet, np, torch, tp):
+    # Je mesure les réponses et les temps des trois modèles, avec deux réglages de fils de calcul.
+    fils_defaut = torch.get_num_threads()
+    fils_petit = min(2, fils_defaut)  # petite machine sans GPU
+    mesures = mesurer_etape2(modeles_imagenet, images_exemple, tp.transformation(224), categories)
+    _mesures_petit = mesurer_etape2(modeles_imagenet, images_exemple, tp.transformation(224), categories,
+                                    fils=fils_petit)
+    classes_acceptees = {  # mon jugement, image par image
+        "chat": {"Egyptian cat", "tabby", "tiger cat"},
+        "café": {"espresso", "coffee mug"},
+        "astronaute": set(),
+        "fusée": set(),
+    }
+    noms_modeles = list(modeles_imagenet)
+    top1 = {cle: m["top3"][0] for cle, m in mesures.items()}
+    juste = {cle: top1[cle][0] in classes_acceptees[cle[0]] for cle in mesures}
+    images_accord = [i for i in images_exemple if len({top1[i, m][0] for m in noms_modeles}) == 1]
+    temps = {m: np.concatenate([mesures[i, m]["temps_ms"] for i in images_exemple]) for m in noms_modeles}
+    temps_petit = {m: np.concatenate([_mesures_petit[i, m]["temps_ms"] for i in images_exemple]) for m in noms_modeles}
+    temps_median = {m: float(np.median(t)) for m, t in temps.items()}
+    temps_median_petit = {m: float(np.median(t)) for m, t in temps_petit.items()}
+    poids_millions = {m: tp.nombre_parametres(modeles_imagenet[m]) / 1e6 for m in noms_modeles}
+    proba_chat = {m: sum(mesures["chat", m]["probas"][categories.index(c)].item() for c in classes_acceptees["chat"])
+                  for m in noms_modeles}  # races de chat additionnées
+    casques = sorted({c for m in noms_modeles for c, _ in mesures["astronaute", m]["top3"] if "helmet" in c})
+    return (
+        casques,
+        fils_defaut,
+        fils_petit,
+        images_accord,
+        juste,
+        noms_modeles,
+        poids_millions,
+        proba_chat,
+        temps,
+        temps_median,
+        temps_median_petit,
+        temps_petit,
+        top1,
+    )
+
+
+@app.cell(hide_code=True)
+def _(images_exemple, juste, noms_modeles, np, plt, top1):
+    # Je trace la confiance de la première classe pour comparer l'astronaute aux objets connus.
+    _fig, _ax = plt.subplots(figsize=(7.5, 3.2))
+    _largeur = 0.26
+    for _k, _m in enumerate(noms_modeles):
+        _barres = _ax.bar(np.arange(len(images_exemple)) + (_k - 1) * _largeur,
+                          [top1[_i, _m][1] * 100 for _i in images_exemple], _largeur, label=_m)
+        for _b, _i in zip(_barres, images_exemple):
+            if not juste[_i, _m]:
+                _b.set_hatch("///")  # première réponse fausse
+                _b.set_edgecolor("black")
+    _ax.bar([0], [0], width=0, color="white", edgecolor="black", hatch="///", label="première réponse fausse")
+    _ax.set_xticks(np.arange(len(images_exemple)), list(images_exemple))
+    _ax.set_ylabel("confiance de la première classe (%)")
+    _ax.set_title("Confiance de la première classe, par image et par modèle", fontsize=10)
+    _ax.legend(fontsize=8)
+    _fig
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    fils_defaut,
+    fils_petit,
+    noms_modeles,
+    np,
+    plt,
+    poids_millions,
+    temps,
+    temps_median,
+    temps_median_petit,
+    temps_petit,
+):
+    # Je mets le temps d'une prédiction, avec deux réglages de fils, à côté de la taille du modèle.
+    _fig, (_g, _d) = plt.subplots(1, 2, figsize=(7.5, 3.0))
+    _x = np.arange(len(noms_modeles))
+    _series = [(temps, temps_median, f"{fils_defaut} fils (défaut)")]
+    if fils_petit < fils_defaut:
+        _series.append((temps_petit, temps_median_petit, f"{fils_petit} fils"))
+    _l = 0.76 / len(_series)
+    for _k, (_t, _med, _nom) in enumerate(_series):
+        _v = [_med[_m] for _m in noms_modeles]
+        _g.bar(_x + (_k - (len(_series) - 1) / 2) * _l, _v, _l, label=_nom,
+               yerr=[[_a - _t[_m].min() for _a, _m in zip(_v, noms_modeles)],
+                     [_t[_m].max() - _a for _a, _m in zip(_v, noms_modeles)]], capsize=3)  # du minimum au maximum
+    _g.set_xticks(_x, noms_modeles)
+    _g.set_yscale("log")  # sinon les rapides disparaissent
+    _g.set_ylabel("temps médian (ms), échelle log")
+    _g.set_title("Temps d'une prédiction (min, médiane, max)", fontsize=9)
+    _g.legend(fontsize=7)
+    _d.bar(noms_modeles, [poids_millions[_m] for _m in noms_modeles], color="tab:gray")
+    _d.set_ylabel("poids (millions)")
+    _d.set_title("Taille du modèle", fontsize=9)
+    for _a in (_g, _d):
+        _a.tick_params(axis="x", labelsize=8)
+    _fig.suptitle("Temps de prédiction et taille des trois modèles", fontsize=10)
+    _fig.tight_layout()
+    _fig
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    casques,
+    fils_defaut,
+    fils_petit,
+    images_accord,
+    images_exemple,
+    juste,
+    mo,
+    noms_modeles,
+    poids_millions,
+    proba_chat,
+    temps_median,
+    temps_median_petit,
+    top1,
+):
+    # J'insère dans mes réponses les chiffres calculés plus haut.
+    _pct = lambda v: f"{v:.0%}".replace("%", " %")
+    _ms = lambda t, m: f"{t[m]:.0f} ms"
+    _poids = lambda m: f"{poids_millions[m]:.1f}".replace(".", ",")
+    _et = lambda xs: ", ".join(xs[:-1]) + " et " + xs[-1] if len(xs) > 1 else "".join(xs)
+    _classes = lambda i: _et([f"« {top1[i, m][0]} »" for m in noms_modeles])
+    _justes = [top1[c][1] for c in top1 if juste[c]]
+    _astro = [top1["astronaute", m][1] for m in noms_modeles]
+    _chat = [top1["chat", m][1] for m in noms_modeles]
+    _obelisk = top1["fusée", "resnet18"]
+    _bonnes = {m: [top1[i, m][1] for i in images_exemple if juste[i, m]] for m in noms_modeles}
+    _fausses = {m: [top1[i, m][1] for i in images_exemple if not juste[i, m]] for m in noms_modeles}
+    _trie = [m for m in noms_modeles if max(_fausses[m], default=0) < min(_bonnes[m], default=0)]  # un seuil suffit
+    _n_justes = sum(juste.values())
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
-    3. ...
+    #### 1
+
+    Les trois modèles donnent la même première classe sur {len(images_accord)} images sur {len(images_exemple)}
+    ({", ".join(images_accord)}), soit un accord de {_pct(len(images_accord) / len(images_exemple))}. Je compte une
+    première réponse comme juste quand elle fait partie des classes que j'accepte pour l'image, par exemple les
+    trois races de chat pour le chat. Avec cette règle, {_n_justes} premières réponses sur {len(juste)} sont
+    justes ({_pct(_n_justes / len(juste))}), toutes sur le chat et le café. Les réponses fausses sont hachurées
+    dans le premier graphique de cette étape.
+
+    Sur le chat, les modèles n'hésitent qu'entre des races voisines, une confusion qu'une personne ferait aussi.
+    Sur la fusée, aucun ne trouve l'objet, et les réponses {_classes("fusée")} restent pourtant raisonnables.
+    Elles reprennent sa forme élancée ou les tours métalliques qui l'entourent, et un missile est proche d'une
+    fusée sans en être une.
+
+    Sur l'astronaute, aucune réponse ne peut être juste, car ImageNet n'a pas de classe pour lui. Seul son
+    casque en a une, et {_et([f"« {c} »" for c in casques])} apparaissent bien parmi les trois premières réponses
+    de certains modèles. Les premières réponses {_classes("astronaute")} ne décrivent en revanche rien de l'image,
+    et ces erreurs ne sont pas raisonnables. Les modèles s'accordent donc quand l'objet ressemble à ce qu'ils ont
+    appris, et se dispersent dès qu'il s'en éloigne.
+
+    #### 2
+
+    Sur l'astronaute, la première classe ne reçoit que {_pct(min(_astro))} à {_pct(max(_astro))} selon le modèle,
+    contre {_pct(min(_justes, default=0))} à {_pct(max(_justes, default=0))} pour les bonnes réponses sur les
+    autres images. La confiance est donc basse, mais le modèle répond quand même. Le softmax répartit toujours
+    100 % entre ses 1000 classes, et aucune ne veut dire « rien de tout cela ».
+
+    Un seuil sur la confiance écarterait l'astronaute, mais un seuil commun aux trois modèles laisserait passer
+    « {_obelisk[0]} », réponse fausse de resnet18 à {_pct(_obelisk[1])}. Elle est plus sûre que
+    {sum(v < _obelisk[1] for v in _justes)} des {len(_justes)} bonnes réponses. Fixé modèle par modèle, un seuil
+    sépare toutes les bonnes réponses des erreurs pour {_et(_trie)}, mais pas pour resnet18.
+
+    Le chat montre la limite inverse. Sa première classe n'obtient que {_pct(min(_chat))} à {_pct(max(_chat))},
+    alors que l'ensemble des classes de chat atteint {_pct(min(proba_chat.values()))} à
+    {_pct(max(proba_chat.values()))}, car la probabilité se partage entre des races voisines. Un seuil haut
+    rejetterait donc des réponses justes.
+
+    J'en déduis qu'en production un score de confiance ne suffit pas seul à filtrer les erreurs. Il faut fixer
+    son seuil sur des données réelles du cas d'usage et faire vérifier les cas douteux. Un modèle peu sûr de lui
+    répond quand même, et un modèle sûr de lui peut se tromper.
+
+    #### 3
+
+    Sur le processeur de mon Mac, avec les {fils_defaut} fils de calcul que PyTorch utilise par défaut, une
+    prédiction prend en médiane {_ms(temps_median, "resnet18")} pour resnet18, {_ms(temps_median, "deit_tiny")}
+    pour deit_tiny et {_ms(temps_median, "efficientnet_b0")} pour efficientnet_b0. Une machine sans GPU a souvent
+    beaucoup moins de cœurs, et je mesure donc aussi avec {fils_petit} fils. Avec ce réglage, deit_tiny
+    passe devant avec {_ms(temps_median_petit, "deit_tiny")} contre {_ms(temps_median_petit, "resnet18")} pour
+    resnet18, et efficientnet_b0 descend à {_ms(temps_median_petit, "efficientnet_b0")}. Le second graphique de
+    cette étape montre ces temps et leur dispersion.
+
+    Le modèle efficientnet_b0 est pourtant le plus léger des trois, avec {_poids("efficientnet_b0")} millions de
+    poids, contre {_poids("deit_tiny")} pour deit_tiny et {_poids("resnet18")} pour resnet18. Le cours dit que
+    moins de poids ne veut pas toujours dire plus rapide, et mes mesures le confirment. Ce modèle ralentit même
+    quand PyTorch lui donne plus de fils, ce qui montre qu'une bonne part de son retard vient du réglage. Un
+    temps d'inférence se mesure donc sur la machine visée, avec ses réglages, et ne se déduit pas de la taille
+    du modèle.
+
+    Je déploierais deit_tiny. C'est le plus rapide avec {fils_petit} fils, et il trouve autant de premières
+    réponses justes que les autres, {len(_bonnes["deit_tiny"])} sur {len(images_exemple)}. Sa confiance sépare
+    aussi ses bonnes réponses, au moins {_pct(min(_bonnes["deit_tiny"], default=0))}, de ses erreurs, au plus
+    {_pct(max(_fausses["deit_tiny"], default=0))}, alors que resnet18 donne « {_obelisk[0]} » à
+    {_pct(_obelisk[1])}, plus que sa bonne réponse sur le chat à {_pct(top1["chat", "resnet18"][1])}. Je garde
+    resnet18 comme second choix, car il reste le plus rapide avec {fils_defaut} fils.
+
+    Mes {fils_petit} fils tournent toutefois sur des cœurs rapides de mon Mac et ne reproduisent pas un petit
+    processeur. L'ordre entre deit_tiny et resnet18 reste donc à mesurer sur la machine visée.
     """)
     return
 
@@ -453,18 +700,16 @@ def _(mo):
     return
 
 
-@app.cell
-def _(nn):
-    def retirer_tete(modele):
-        """Remplace la couche de classification par nn.Identity() et renvoie le modèle."""
-        # TODO 1 : trouvez la tête de classification et remplacez-la par nn.Identity().
-        # La même fonction doit marcher pour les trois modèles.
-        raise NotImplementedError("À compléter")
-    return (retirer_tete,)
+@app.function
+def retirer_tete(modele):
+    """Remplace la couche de classification par nn.Identity() et renvoie le modèle."""
+    # TODO 1 : trouvez la tête de classification et remplacez-la par nn.Identity().
+    # La même fonction doit marcher pour les trois modèles.
+    raise NotImplementedError("À compléter")
 
 
 @app.cell(hide_code=True)
-def _(mo, retirer_tete, tests, tp):
+def _(mo, tests, tp):
     ok_todo1, _affichage = tp.verifier(tests.tests_retirer_tete(retirer_tete), mo)
     _affichage
     return (ok_todo1,)
@@ -488,18 +733,7 @@ def _(mo):
 
 
 @app.cell
-def _(
-    bouton_embeddings,
-    img_tr,
-    img_va,
-    mo,
-    ok_todo1,
-    retirer_tete,
-    time,
-    tp,
-    y_tr,
-    y_va,
-):
+def _(bouton_embeddings, img_tr, img_va, mo, ok_todo1, time, tp, y_tr, y_va):
     tp.bloquer_si(not ok_todo1, mo, "Terminez le TODO 1 pour débloquer cette étape.")
     _noms = ["resnet18", "efficientnet_b0", "deit_tiny"]
     _caches = {n: tp.charger_cache(f"tp1_emb_va_{n}") for n in _noms}
@@ -605,13 +839,14 @@ def _(mo):
 
 
 @app.cell
-def _(np):
+def _():
     from skimage.feature import hog
 
     def descripteurs_classiques(image):
         """image : PIL.Image -> vecteur numpy de longueur 1812 (HOG + histogrammes de couleur)."""
         # TODO 2
         raise NotImplementedError("À compléter")
+
     return (descripteurs_classiques,)
 
 
@@ -665,7 +900,7 @@ def _(
 def _(mo, resultat_classique, resultats_fe, tp):
     tableau_comparatif = [resultat_classique] + list(resultats_fe)
     mo.vstack([mo.md(f"Hasard : {1 / 37:.1%} (37 classes)."), tp.tableau(tableau_comparatif, mo)])
-    return (tableau_comparatif,)
+    return
 
 
 @app.cell(hide_code=True)
@@ -748,17 +983,15 @@ def _(mo):
     return
 
 
-@app.cell
-def _(torch):
-    def creer_optimiseur(modele, lr_tete, lr_backbone):
-        """Renvoie un AdamW avec un learning rate pour la tête et un autre pour le backbone dégelé."""
-        # TODO 4
-        raise NotImplementedError("À compléter")
-    return (creer_optimiseur,)
+@app.function
+def creer_optimiseur(modele, lr_tete, lr_backbone):
+    """Renvoie un AdamW avec un learning rate pour la tête et un autre pour le backbone dégelé."""
+    # TODO 4
+    raise NotImplementedError("À compléter")
 
 
 @app.cell(hide_code=True)
-def _(creer_optimiseur, mo, ok_todo3, tests, tp):
+def _(mo, ok_todo3, tests, tp):
     tp.bloquer_si(not ok_todo3, mo, "Terminez le TODO 3 d'abord.")
     ok_todo4, _affichage = tp.verifier(tests.tests_optimiseur(creer_optimiseur, geler_backbone), mo)
     _affichage
@@ -847,7 +1080,6 @@ def _(
     cfg_lr_backbone,
     cfg_lr_tete,
     classes,
-    creer_optimiseur,
     img_tr,
     img_va,
     mo,
@@ -974,7 +1206,17 @@ def _(bouton_test, classes, img_te, mo, modele_ft, np, tp, y_te):
 
 
 @app.cell(hide_code=True)
-def _(descripteurs_classiques, historique_ft, img_te, mo, np, pred_ft, svm_classique, tp, y_te):
+def _(
+    descripteurs_classiques,
+    historique_ft,
+    img_te,
+    mo,
+    np,
+    pred_ft,
+    svm_classique,
+    tp,
+    y_te,
+):
     _ds = tp.DatasetImages(img_te, y_te, transform=lambda x: x)
     _f_te = np.stack([descripteurs_classiques(_ds.image_brute(i)) for i in range(len(_ds))])
     _acc_classique = float(np.mean(svm_classique.predict(_f_te) == np.asarray(y_te)))
@@ -1080,36 +1322,23 @@ def _(mo):
     return
 
 
-@app.cell
-def _(torch):
-    def grad_cam(modele, couche, image, classe=None):
-        """image : tenseur (1, 3, H, W). Renvoie une carte numpy (h, w) dans [0, 1] pour `classe`
-        (par défaut, la classe prédite)."""
-        # TODO 7
-        raise NotImplementedError("À compléter")
-    return (grad_cam,)
+@app.function
+def grad_cam(modele, couche, image, classe=None):
+    """image : tenseur (1, 3, H, W). Renvoie une carte numpy (h, w) dans [0, 1] pour `classe`
+    (par défaut, la classe prédite)."""
+    # TODO 7
+    raise NotImplementedError("À compléter")
 
 
 @app.cell(hide_code=True)
-def _(grad_cam, mo, tests, tp):
+def _(mo, tests, tp):
     ok_todo7, _affichage = tp.verifier(tests.tests_gradcam(grad_cam), mo)
     _affichage
     return (ok_todo7,)
 
 
 @app.cell
-def _(
-    classes,
-    ds_test_ft,
-    grad_cam,
-    mo,
-    modele_ft,
-    np,
-    ok_todo7,
-    pred_ft,
-    tp,
-    y_te,
-):
+def _(classes, ds_test_ft, mo, modele_ft, np, ok_todo7, pred_ft, tp, y_te):
     tp.bloquer_si(not ok_todo7, mo, "Terminez le TODO 7 pour appliquer Grad-CAM.")
     for _p in modele_ft.parameters():
         _p.requires_grad_(True)  # nécessaire si une partie du réseau était gelée
@@ -1165,17 +1394,7 @@ def _(mo):
 
 
 @app.cell(hide_code=True)
-def _(
-    Image,
-    classes,
-    grad_cam,
-    mo,
-    modele_ft,
-    ok_todo7,
-    plt,
-    televersement,
-    tp,
-):
+def _(Image, classes, mo, modele_ft, ok_todo7, plt, televersement, tp):
     import io as _io
 
     mo.stop(not televersement.value, mo.md("En attente d'une image."))
@@ -1272,7 +1491,6 @@ def _(
     np,
     ok_todo1,
     ok_todo2,
-    retirer_tete,
     tp,
 ):
     tp.bloquer_si(not (ok_todo1 and ok_todo2), mo, "Terminez les TODO 1 et 2 d'abord.")
