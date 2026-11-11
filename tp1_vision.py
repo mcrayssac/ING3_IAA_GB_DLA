@@ -703,9 +703,13 @@ def _(mo):
 @app.function
 def retirer_tete(modele):
     """Remplace la couche de classification par nn.Identity() et renvoie le modèle."""
-    # TODO 1 : trouvez la tête de classification et remplacez-la par nn.Identity().
-    # La même fonction doit marcher pour les trois modèles.
-    raise NotImplementedError("À compléter")
+    import torch.nn as nn
+
+    for nom in ("fc", "classifier", "head"):  # resnet18, efficientnet_b0, deit_tiny
+        if hasattr(modele, nom):
+            setattr(modele, nom, nn.Identity())
+            return modele
+    raise ValueError("couche de classification introuvable")
 
 
 @app.cell(hide_code=True)
@@ -805,13 +809,328 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(np, time, torch):
+    def temps_cpu(modele, x, fils, n_passes=30):
+        """Pour une image préparée x, je renvoie la médiane en millisecondes du temps de prédiction du modèle
+        sur le processeur avec fils fils de calcul, après une passe d'échauffement."""
+        fils_avant = torch.get_num_threads()
+        torch.set_num_threads(fils)
+        try:
+            modele = modele.cpu().eval()
+            with torch.no_grad():
+                modele(x)  # échauffement, ignoré
+                temps = []
+                for _ in range(n_passes):
+                    t = time.perf_counter()
+                    modele(x)
+                    temps.append((time.perf_counter() - t) * 1000)
+        finally:
+            torch.set_num_threads(fils_avant)
+        return float(np.median(temps))
+
+    return (temps_cpu,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def intervalle(valeurs, tirages):
+        """Je renvoie la moyenne de valeurs et son intervalle à 95 %, calculé sur les tirages bootstrap donnés,
+        une ligne d'indices par tirage."""
+        valeurs = np.asarray(valeurs, dtype=float)
+        moyennes = valeurs[tirages].mean(axis=1)
+        return float(valeurs.mean()), float(np.percentile(moyennes, 2.5)), float(np.percentile(moyennes, 97.5))
+
+    return (intervalle,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    LogisticRegression,
+    StandardScaler,
+    embeddings,
+    fils_defaut,
+    fils_petit,
+    img_va,
+    intervalle,
+    make_pipeline,
+    mo,
+    np,
+    temps_cpu,
+    time,
+    torch,
+    tp,
+    y_tr,
+    y_va,
+):
+    # Je mesure ce que le tableau ne donne pas, l'incertitude des taux, les opérations par image et le temps sur processeur.
+    from torch.utils.flop_counter import FlopCounterMode as _Compteur
+
+    _debut = time.perf_counter()
+    _noms = list(embeddings)
+    _justes = {}
+    for _n in _noms:
+        _clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.5))
+        _clf.fit(embeddings[_n]["tr"], y_tr)
+        _justes[_n] = _clf.predict(embeddings[_n]["va"]) == np.asarray(y_va)
+    n_tirages_fe = 2000
+    couleurs_fe = {"resnet18": "#2a78d6", "efficientnet_b0": "#eb6834", "deit_tiny": "#1baf7a"}  # lisibles par les daltoniens
+    _tirages = np.random.default_rng(0).integers(0, len(y_va), (n_tirages_fe, len(y_va)))  # mêmes tirages partout
+    ic_fe = {_n: intervalle(_justes[_n], _tirages) for _n in _noms}
+    diff_fe = {}
+    for _a, _b in [("efficientnet_b0", "deit_tiny"), ("efficientnet_b0", "resnet18"), ("resnet18", "deit_tiny")]:
+        _d = _justes[_a].astype(int) - _justes[_b].astype(int)
+        diff_fe[_a, _b] = intervalle(_d, _tirages) + (int((_d == 1).sum()), int((_d == -1).sum()))
+    _x = tp.DatasetImages(img_va, y_va, tp.transformation(224))[0][0][None]  # une image préparée
+    temps_fe, gflops_fe = {}, {}
+    for _n in _noms:
+        _m = retirer_tete(tp.charger_modele(_n))
+        for _f in {fils_petit, fils_defaut}:
+            temps_fe[_n, _f] = temps_cpu(_m, _x, _f)
+        for _mod in _m.modules():
+            if hasattr(_mod, "fused_attn"):
+                _mod.fused_attn = False  # sinon l'attention échappe au compte
+        with torch.no_grad(), _Compteur(display=False) as _c:
+            _m(_x)
+        gflops_fe[_n] = _c.get_total_flops() / 1e9
+    appareil_fe = str(tp.appareil())
+    mo.md(f"Mes mesures de cette étape ont pris {time.perf_counter() - _debut:.0f} s.")
+    return (
+        appareil_fe,
+        couleurs_fe,
+        diff_fe,
+        gflops_fe,
+        ic_fe,
+        n_tirages_fe,
+        temps_fe,
+    )
+
+
+@app.cell(hide_code=True)
+def _(diff_fe, mo, n_tirages_fe, plt, y_va):
+    # Je trace l'écart de taux de bonnes réponses entre deux modèles, avec son intervalle à 95 %.
+    _paires = list(diff_fe)
+    _fig, _ax = plt.subplots(figsize=(7.5, 2.6))
+    for _k, _p in enumerate(_paires):
+        _m, _bas, _haut = (100 * _v for _v in diff_fe[_p][:3])
+        _ax.errorbar(_m, _k, xerr=[[_m - _bas], [_haut - _m]], fmt="o", capsize=4, color="#52514e")  # neutre, pas un modèle
+    _ax.axvline(0, color="gray", lw=1, ls="--")  # aucun écart
+    _ax.set_yticks(range(len(_paires)), [f"{_a} moins {_b}" for _a, _b in _paires])
+    _ax.set_xlabel("écart de taux de bonnes réponses (points)")
+    _ax.set_title("Écart de taux de bonnes réponses entre deux modèles, intervalle à 95 %", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(f"""
+    Pour chaque paire, je compare les deux modèles sur les mêmes {len(y_va)} images de validation. Le point est
+    la différence de leurs taux de bonnes réponses, en points, positive quand le premier modèle nommé a plus souvent
+    raison. Pour l'intervalle à 95 %, je tire {n_tirages_fe} fois {len(y_va)} images avec remise parmi celles de
+    validation, je recalcule l'écart sur chaque tirage et je garde l'intervalle qui laisse de côté les 2,5 % d'écarts
+    les plus bas et les 2,5 % les plus hauts. Quand la barre coupe la ligne du zéro, l'écart peut venir du seul hasard
+    des images de validation.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(appareil_fe, couleurs_fe, embeddings, fils_petit, ic_fe, plt, temps_fe):
+    # Je place chaque modèle selon son taux et son temps sur processeur, à côté du temps du tableau.
+    import matplotlib.ticker as _tk
+
+    _fig, _ax = plt.subplots(figsize=(7.5, 3.4))
+    for _n in ic_fe:
+        _acc = 100 * ic_fe[_n][0]
+        _ax.scatter(temps_fe[_n, fils_petit], _acc, color=couleurs_fe[_n], s=60)
+        _ax.scatter(float(embeddings[_n]["ms"]), _acc, facecolors="none", edgecolors=couleurs_fe[_n], s=60)
+        _ax.annotate(_n, (temps_fe[_n, fils_petit], _acc), xytext=(6, 4), textcoords="offset points", fontsize=8)
+    _ax.scatter([], [], color="gray", label=f"processeur, {fils_petit} fils, calcul du vecteur")
+    _support = {"mps": "puce graphique", "cuda": "carte graphique", "cpu": "processeur"}.get(appareil_fe, appareil_fe)
+    _ax.scatter([], [], facecolors="none", edgecolors="gray", label=f"tableau, sur {_support}, lecture comprise")
+    _ax.set_xscale("log")  # temps très inégaux
+    _tous = [temps_fe[_n, fils_petit] for _n in ic_fe] + [float(embeddings[_n]["ms"]) for _n in ic_fe]
+    _ax.set_xlim(min(_tous) * 0.7, max(_tous) * 2)  # place pour les noms
+    _ax.margins(y=0.15)
+    _ax.xaxis.set_major_locator(_tk.LogLocator(subs=(1, 2, 5)))
+    _ax.xaxis.set_major_formatter(_tk.FormatStrFormatter("%g"))  # 2, 5, 10, 20
+    _ax.xaxis.set_minor_formatter(_tk.NullFormatter())
+    _ax.set_xlabel("temps par image (ms), échelle log")
+    _ax.set_ylabel("bonnes réponses en validation (%)")
+    _ax.set_title("Taux de bonnes réponses et temps de calcul des trois modèles", fontsize=10)
+    _ax.legend(fontsize=8)
+    _fig.tight_layout()
+    _fig
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    couleurs_fe,
+    diff_fe,
+    fils_defaut,
+    fils_petit,
+    gflops_fe,
+    ic_fe,
+    mo,
+    plt,
+    temps_fe,
+):
+    # Je réunis par modèle l'écart de qualité, les opérations et les temps sur processeur.
+    import matplotlib.ticker as _tk
+
+    _noms = list(ic_fe)
+    _meilleur = max(_noms, key=lambda n: ic_fe[n][0])
+    _ecarts = {_meilleur: (0.0, 0.0, 0.0)}
+    for (_a, _b), (_m, _bas, _haut, *_reste) in diff_fe.items():
+        if _a == _meilleur:
+            _ecarts[_b] = (-_m, -_haut, -_bas)  # écart du modèle au meilleur
+        elif _b == _meilleur:
+            _ecarts[_a] = (_m, _bas, _haut)
+    _fils = sorted({fils_petit, fils_defaut})
+    _forme = {fils_petit: "o", fils_defaut: "s"}
+    _rapide = {_f: min(temps_fe[_n, _f] for _n in _noms) for _f in _fils}
+    _fig, (_q, _o, _t) = plt.subplots(1, 3, figsize=(7.5, 3.4), sharey=True)
+    for _k, _n in enumerate(_noms):
+        _c = couleurs_fe[_n]
+        _m, _bas, _haut = (100 * _v for _v in _ecarts[_n])
+        _q.errorbar(_m, _k, xerr=[[_m - _bas], [_haut - _m]], fmt="o", capsize=4, color=_c)
+        _o.barh(_k, gflops_fe[_n], height=0.4, color=_c)
+        _temps = [temps_fe[_n, _f] for _f in _fils]
+        _t.plot(_temps, [_k] * len(_temps), color=_c, lw=2)
+        for _f in _fils:
+            _t.scatter(temps_fe[_n, _f], _k, color=_c, marker=_forme[_f], s=40, zorder=3)
+        _pire = max(temps_fe[_n, _f] / _rapide[_f] for _f in _fils)
+        _t.annotate(f"×{_pire:.1f} au pire".replace(".", ","), (1.04, _k), xycoords=("axes fraction", "data"),
+                    ha="left", va="center", fontsize=8, annotation_clip=False)  # colonne hors du cadre
+    for _f in _fils:
+        _t.scatter([], [], color="gray", marker=_forme[_f], s=40, label=f"{_f} fils")
+    _q.axvline(0, color="gray", lw=1, ls="--")  # aucun écart
+    _q.set_yticks(range(len(_noms)), _noms)
+    _q.invert_yaxis()
+    _q.set_title("qualité", fontsize=9)
+    _q.set_xlabel(f"écart avec {_meilleur} (points)\nintervalle à 95 %")
+    _o.set_title("coût, toute machine", fontsize=9)
+    _o.set_xlabel("opérations par image\n(milliards)")
+    _t.set_title("temps mesuré ici", fontsize=9)
+    _t.set_xscale("log")  # temps très inégaux
+    _t.set_xlim(min(temps_fe.values()) * 0.7, max(temps_fe.values()) * 1.5)
+    _t.xaxis.set_major_locator(_tk.LogLocator(subs=(1, 3)))
+    _t.xaxis.set_major_formatter(_tk.FormatStrFormatter("%g"))  # 10, 30, 100
+    _t.xaxis.set_minor_formatter(_tk.NullFormatter())
+    _t.set_xlabel("temps par image\n(ms, échelle log)")
+    _t.legend(fontsize=7, loc="upper center", bbox_to_anchor=(0.5, -0.42), ncol=len(_fils), frameon=False)
+    for _a in (_q, _o, _t):
+        _a.tick_params(labelsize=8)
+        _a.xaxis.label.set_size(9)
+    _fig.suptitle("Écart de qualité, opérations et temps sur processeur des trois modèles", fontsize=10)
+    _fig.tight_layout()
+    _reglages = " et ".join(str(_f) for _f in _fils)
+    mo.vstack([_fig, mo.md(f"""
+    Chaque ligne réunit les mesures d'un modèle. À gauche, je place l'écart de son taux de bonnes réponses avec
+    {_meilleur}, le meilleur, et son intervalle à 95 %, calculés comme dans le premier graphique de cette étape. Je
+    compte les opérations sur le modèle lui-même, et leur nombre reste le même sur toute machine, alors que les temps
+    dépendent du processeur et de la façon dont PyTorch y est compilé. À droite des temps, j'écris le pire rapport,
+    avec {_reglages} fils, entre le temps du modèle et celui du modèle le plus rapide au même réglage. Un facteur
+    proche de 1 veut dire que le modèle reste parmi les plus rapides à chaque réglage mesuré.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    diff_fe,
+    embeddings,
+    fils_defaut,
+    fils_petit,
+    gflops_fe,
+    ic_fe,
+    mo,
+    temps_fe,
+    y_va,
+):
+    # J'insère dans mes réponses les chiffres calculés plus haut.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _ms = lambda v: _n(v, 1 if v < 10 else 0) + " ms"
+    _taux = {n: _n(100 * ic_fe[n][0]) for n in ic_fe}
+    _ed, _er, _rd = diff_fe["efficientnet_b0", "deit_tiny"], diff_fe["efficientnet_b0", "resnet18"], diff_fe["resnet18", "deit_tiny"]
+    _par = {n: embeddings[n]["params"] / 1e6 for n in embeddings}
+    _dim = {n: embeddings[n]["tr"].shape[1] for n in embeddings}
+    _op = {n: _n(gflops_fe[n], 2) for n in gflops_fe}
+    _p, _d = fils_petit, fils_defaut
+    _rapide = {f: min(temps_fe[n, f] for n in embeddings) for f in (_p, _d)}
+    _pire = {n: max(temps_fe[n, f] / _rapide[f] for f in (_p, _d)) for n in embeddings}
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
+    #### 1
+
+    Sur la validation, les meilleurs embeddings sont ceux d'efficientnet_b0, avec {_taux["efficientnet_b0"]} % de
+    bonnes réponses sur {len(y_va)} images, contre {_taux["resnet18"]} % pour resnet18 et {_taux["deit_tiny"]} %
+    pour deit_tiny. Ce n'est pas l'architecture qui a le plus de paramètres, c'est même celle qui en a le moins,
+    {_n(_par["efficientnet_b0"])} millions sans sa tête contre {_n(_par["deit_tiny"])} pour deit_tiny et
+    {_n(_par["resnet18"])} pour resnet18. Le plus gros des trois, resnet18, ne se distingue pas de deit_tiny, qui en
+    a {_n(_par["resnet18"] / _par["deit_tiny"], 0)} fois moins, puisque l'écart de {_n(100 * _rd[0])} point entre eux
+    a un intervalle à 95 % de {_n(100 * _rd[1])} à {_n(100 * _rd[2])}.
+
+    L'avance d'efficientnet_b0 sur deit_tiny (premier graphique de cette étape), {_n(100 * _ed[0])} points avec un
+    intervalle à 95 % de {_n(100 * _ed[1])} à {_n(100 * _ed[2])}, exclut zéro, mais elle tient à {_ed[3]} images où
+    seul efficientnet_b0 a raison contre {_ed[4]} où seul deit_tiny a raison, et sa borne basse ne vaut que
+    {round(_ed[1] * len(y_va))} images. C'est aussi l'une des trois comparaisons faites sur les mêmes images, ce qui
+    l'affaiblit encore. Son avance de {_n(100 * _er[0])} points sur resnet18 a un intervalle qui contient zéro, de
+    {_n(100 * _er[1])} à {_n(100 * _er[2])}. Sur ces images, efficientnet_b0 est donc probablement devant deit_tiny,
+    mais je ne peux pas le séparer de resnet18.
+
+    Le nombre de paramètres ne dit pas non plus la longueur du vecteur que reçoit le classifieur. Le plus petit des
+    trois, efficientnet_b0, donne le plus long, {_dim["efficientnet_b0"]} valeurs contre {_dim["resnet18"]} pour
+    resnet18 et {_dim["deit_tiny"]} pour deit_tiny, et cet ordre est aussi celui des taux. Un classifieur linéaire a
+    ainsi plus de valeurs pour séparer les races avec efficientnet_b0, ce qui peut expliquer une partie de son
+    avance, sans que trois modèles suffisent à en faire une règle.
+
+    #### 2
+
+    Pour une machine sans GPU, je retiens resnet18 comme meilleur compromis, avec une marge mince sur deit_tiny. Je
+    ne connais pas le processeur de la machine visée, et mon Mac n'en est qu'un exemple, donc je juge le coût avec
+    deux indices qui se généralisent mieux qu'un temps mesuré une fois (troisième graphique de cette étape). Le
+    premier est le nombre d'opérations par image, le même sur toute machine, {_op["efficientnet_b0"]} milliard pour
+    efficientnet_b0, {_op["deit_tiny"]} pour deit_tiny et {_op["resnet18"]} pour resnet18. Le second est le pire
+    rapport au modèle le plus rapide avec {_p} puis {_d} fils de calcul, qui dit si un modèle reste parmi les plus
+    rapides quand le nombre de fils change, et il vaut {_n(_pire["deit_tiny"])} pour deit_tiny,
+    {_n(_pire["resnet18"])} pour resnet18 et {_n(_pire["efficientnet_b0"], 0)} pour efficientnet_b0.
+
+    Ces deux indices se contredisent pour efficientnet_b0. Il demande
+    {_n(gflops_fe["resnet18"] / gflops_fe["efficientnet_b0"], 0)} fois moins d'opérations que resnet18 mais prend
+    {_n(temps_fe["efficientnet_b0", _p] / temps_fe["resnet18", _p], 0)} fois plus de temps avec {_p} fils, et son
+    temps passe de {_ms(temps_fe["efficientnet_b0", _p])} à {_ms(temps_fe["efficientnet_b0", _d])} quand j'ajoute
+    des fils. Le temps de ses convolutions par canal, faites de nombreuses petites opérations, dépend très
+    probablement de la façon dont la bibliothèque de calcul est compilée, plus que de leur nombre. Son
+    nombre d'opérations ne prédit donc pas son temps sur une machine inconnue, et ce modèle reste un pari malgré son
+    meilleur taux.
+
+    Entre resnet18 et deit_tiny, ni le temps mesuré ni la qualité ne tranchent nettement, puisque leurs rapports au
+    plus rapide sont proches et que l'écart de taux entre eux contient zéro (réponse 1). Ce qui me fait pencher est
+    la comparaison avec efficientnet_b0. L'écart de resnet18 avec lui va de {_n(-100 * _er[2])} à
+    {_n(-100 * _er[1])} points et peut être nul, alors que celui de deit_tiny, de {_n(-100 * _ed[2])} à
+    {_n(-100 * _ed[1])} points, n'exclut zéro que de {round(_ed[1] * len(y_va))} images. Cet indice est faible, mais
+    c'est le seul qui les départage, et il désigne resnet18 comme le plus proche du meilleur.
+
+    Ce choix a un prix, {_n(100 * (gflops_fe["resnet18"] / gflops_fe["deit_tiny"] - 1), 0)} % d'opérations de plus
+    que deit_tiny. Avec {_p} fils, resnet18 prend d'ailleurs {_ms(temps_fe["resnet18", _p])} contre
+    {_ms(temps_fe["deit_tiny", _p])}. Sur une machine à très peu de cœurs, deit_tiny pourrait donc devenir le
+    meilleur choix. Sur une machine qui exécute bien les convolutions par canal, efficientnet_b0 pourrait le
+    devenir, et seule une mesure sur cette machine peut le dire.
     """)
     return
 
