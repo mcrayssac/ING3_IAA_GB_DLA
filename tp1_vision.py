@@ -1163,8 +1163,13 @@ def _():
 
     def descripteurs_classiques(image):
         """image : PIL.Image -> vecteur numpy de longueur 1812 (HOG + histogrammes de couleur)."""
-        # TODO 2
-        raise NotImplementedError("À compléter")
+        import numpy as np
+        from skimage.color import rgb2gray
+
+        pixels = np.asarray(image.convert("RGB").resize((128, 128)))
+        contours = hog(rgb2gray(pixels), orientations=9, pixels_per_cell=(16, 16), cells_per_block=(2, 2))
+        couleurs = [np.histogram(pixels[..., c], bins=16, range=(0, 256))[0] for c in range(3)]
+        return np.concatenate([contours] + [h / h.sum() for h in couleurs])
 
     return (descripteurs_classiques,)
 
@@ -1235,14 +1240,297 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(time, torch):
+    def ms_par_image(etape, elements):
+        """J'appelle etape sur chaque élément avec un seul fil de calcul, après un appel d'échauffement, et je renvoie
+        le temps moyen d'un appel en millisecondes."""
+        fils_avant = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            etape(elements[0])  # échauffement, ignoré
+            debut = time.perf_counter()
+            for e in elements:
+                etape(e)
+            return (time.perf_counter() - debut) / len(elements) * 1000
+        finally:
+            torch.set_num_threads(fils_avant)
+
+    return (ms_par_image,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    LogisticRegression,
+    SVC,
+    StandardScaler,
+    classes,
+    descripteurs_classiques,
+    embeddings,
+    img_tr,
+    img_va,
+    intervalle,
+    make_pipeline,
+    mo,
+    ms_par_image,
+    n_tirages_fe,
+    np,
+    svm_classique,
+    temps_cpu,
+    time,
+    tp,
+    y_tr,
+    y_va,
+):
+    # Je mesure ce que le tableau ne donne pas, l'incertitude de la baseline, son coût et ce qu'elle sépare.
+    _debut = time.perf_counter()
+    _brut_tr = tp.DatasetImages(img_tr, y_tr, transform=lambda x: x)
+    _brut_va = tp.DatasetImages(img_va, y_va, transform=lambda x: x)
+    _ims_va = [_brut_va.image_brute(i) for i in range(len(_brut_va))]
+    _f_tr = np.stack([descripteurs_classiques(_brut_tr.image_brute(i)) for i in range(len(_brut_tr))])
+    _f_va = np.stack([descripteurs_classiques(_im) for _im in _ims_va])
+    _ytr, _yva = np.asarray(y_tr), np.asarray(y_va)
+    _svm = lambda C=svm_classique[-1].C: make_pipeline(StandardScaler(), SVC(C=C, kernel="rbf"))
+    _tir = lambda n: np.random.default_rng(0).integers(0, n, (n_tirages_fe, n))  # mêmes tirages qu'à l'étape 4
+    _tirages = _tir(len(_yva))
+    ic_cl = intervalle(svm_classique.predict(_f_va) == _yva, _tirages)
+    _acc_c = [np.mean(_svm(_c).fit(_f_tr, _ytr).predict(_f_va) == _yva) for _c in (1, 10, 100, 1000)]
+    ecart_c_cl = round((max(_acc_c) - min(_acc_c)) * len(_yva))
+    parties_cl = {_nom: float(np.mean(_svm().fit(_f_tr[:, _s], _ytr).predict(_f_va[:, _s]) == _yva))
+                  for _nom, _s in (("contours", slice(0, 1764)), ("couleur", slice(1764, None)))}
+    n_sv_cl = int(svm_classique[-1].n_support_.sum())
+    ops_cl = 3 * n_sv_cl * _f_tr.shape[1] + 60 * 128 * 128  # estimé, pas mesuré
+    _imagenet = [_c.lower() for _c in tp.categories_imagenet()]
+    imagenet_cl = sum(any(_n.lower() in _c or (len(_c) > 4 and _c in _n.lower()) for _c in _imagenet) for _n in classes)
+    _noms_chats = {"Abyssinian", "Bengal", "Birman", "Bombay", "British Shorthair", "Egyptian Mau", "Maine Coon",
+                   "Persian", "Ragdoll", "Russian Blue", "Siamese", "Sphynx"}
+    _chats = [_i for _i, _n in enumerate(classes) if _n in _noms_chats] or list(range(len(classes) // 3))  # sinon données synthétiques
+    _chat_tr, _chat_va = np.isin(_ytr, _chats), np.isin(_yva, _chats)
+    _lr = {_n: make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.5)).fit(embeddings[_n]["tr"], _ytr)
+           for _n in ("resnet18", "deit_tiny")}
+    _predit_chat = {"baseline": _svm().fit(_f_tr, _chat_tr).predict(_f_va).astype(bool),
+                    "resnet18": np.isin(_lr["resnet18"].predict(embeddings["resnet18"]["va"]), _chats)}
+    especes_cl = {"n_chats": int(_chat_va.sum()), "n_chiens": int((~_chat_va).sum())}
+    for _nom, _p in _predit_chat.items():
+        especes_cl[_nom] = {"chats": intervalle(_p[_chat_va], _tir(especes_cl["n_chats"])),
+                            "chiens": intervalle(~_p[~_chat_va], _tir(especes_cl["n_chiens"]))}
+    especes_cl["gain"] = intervalle((_predit_chat["baseline"] == _chat_va).astype(int) - (~_chat_va).astype(int), _tirages)
+    _prep = tp.DatasetImages(img_va, y_va, tp.transformation(224))
+    _indices = list(range(len(_ims_va)))
+    _lecture_reseau = ms_par_image(lambda i: _prep[i], _indices)
+    cout_cl = {"baseline": {"lecture": ms_par_image(_brut_va.image_brute, _indices),
+                            "calcul": ms_par_image(descripteurs_classiques, _ims_va),
+                            "prédiction": ms_par_image(lambda f: svm_classique.predict(f[None]), _f_va)}}
+    for _nom in _lr:
+        cout_cl[_nom] = {"lecture": _lecture_reseau,
+                         "calcul": temps_cpu(retirer_tete(tp.charger_modele(_nom)), _prep[0][0][None], 1),
+                         "prédiction": ms_par_image(lambda e: _lr[_nom].predict(e[None]), embeddings[_nom]["va"])}
+    mo.md(f"Mes mesures de cette étape ont pris {time.perf_counter() - _debut:.0f} s.")
+    return (
+        cout_cl,
+        ecart_c_cl,
+        especes_cl,
+        ic_cl,
+        imagenet_cl,
+        n_sv_cl,
+        ops_cl,
+        parties_cl,
+    )
+
+
+@app.cell(hide_code=True)
+def _(cout_cl, couleurs_fe, gflops_fe, mo, n_sv_cl, ops_cl, plt):
+    # Je compare le coût d'une image en opérations et en temps sur processeur.
+    import matplotlib.ticker as _tk
+
+    _noms = ["baseline", *gflops_fe]
+    _couleurs = {"baseline": "#52514e", **couleurs_fe}
+    _ops = {"baseline": ops_cl / 1e6, **{_n: gflops_fe[_n] * 1e3 for _n in gflops_fe}}
+    _total = {_n: sum(cout_cl[_n].values()) for _n in cout_cl}
+    _etapes = {"lecture": 0.35, "calcul": 1.0, "prédiction": 0.65}  # opacité par étape
+    _fig, (_o, _t) = plt.subplots(1, 2, figsize=(7.5, 3.2), sharey=True)
+    for _k, _n in enumerate(_noms):
+        _o.plot(_ops[_n], _k, "o", color=_couleurs[_n], markersize=9)
+        _o.annotate(f"×{_ops[_n] / _ops['baseline']:.0f}", (_ops[_n], _k), xytext=(8, 0), textcoords="offset points",
+                    va="center", fontsize=8)
+        if _n not in cout_cl:
+            _t.annotate("non comparé, voir l'étape 4", (0.02, _k), xycoords=("axes fraction", "data"), va="center",
+                        fontsize=8, color="gray")
+            continue
+        _gauche = 0.0
+        for _e, _opacite in _etapes.items():
+            _t.barh(_k, cout_cl[_n][_e], left=_gauche, height=0.5, color=_couleurs[_n], alpha=_opacite,
+                    edgecolor="white", linewidth=1)
+            _gauche += cout_cl[_n][_e]
+        _t.annotate(f"×{_total[_n] / _total['baseline']:.1f}".replace(".", ","), (_gauche, _k), xytext=(4, 0),
+                    textcoords="offset points", va="center", fontsize=8)
+    for _e, _opacite in _etapes.items():
+        _t.barh([0], [0], color="gray", alpha=_opacite, label=_e)
+    _o.set_yticks(range(len(_noms)), _noms)
+    _o.invert_yaxis()
+    _o.set_xscale("log")
+    _o.set_xlim(min(_ops.values()) / 3, max(_ops.values()) * 8)  # place pour le facteur
+    _o.xaxis.set_major_formatter(_tk.FormatStrFormatter("%g"))
+    _o.set_xlabel("millions d'opérations par image\n(échelle log)")
+    _o.set_title("opérations, sur toute machine", fontsize=9)
+    _t.set_xlim(right=max(_total.values()) * 1.25)
+    _t.set_xlabel("temps par image (ms)\nun fil de calcul")
+    _t.set_title("temps mesuré sur mon Mac", fontsize=9)
+    _t.legend(fontsize=7, loc="lower right")
+    for _a in (_o, _t):
+        _a.tick_params(labelsize=8)
+        _a.xaxis.label.set_size(9)
+    _fig.suptitle("Coût d'une image pour la baseline et les trois réseaux", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(f"""
+    À gauche, j'estime les opérations d'une image, sa lecture mise à part, et ce compte est le même sur toute machine.
+    Pour la baseline, je compte 3 opérations par valeur pour comparer sa description aux {n_sv_cl} descriptions
+    d'entraînement qu'elle garde, plus environ 60 opérations par pixel pour les contours et les couleurs. Pour les
+    réseaux, je reprends le compte de l'étape 4. À droite, je mesure sur le processeur de mon Mac, avec un seul fil de
+    calcul, le temps de chaque étape, qui dépend de la machine et de la façon dont chaque calcul est programmé. La lecture
+    des réseaux comprend leur préparation à 224 pixels, alors que la réduction de la baseline à 128 pixels est comptée
+    dans son calcul, et le temps d'efficientnet_b0, propre au PyTorch de mon Mac, n'est pas comparé.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(couleurs_fe, especes_cl, mo, n_tirages_fe, plt):
+    # Je trace la part des chats et des chiens reconnus par la baseline et par resnet18.
+    _noms = ("baseline", "resnet18")
+    _couleurs = {"baseline": "#52514e", **couleurs_fe}
+    _fig, _ax = plt.subplots(figsize=(7.5, 3.0))
+    _especes = ("chats", "chiens")
+    for _j, _esp in enumerate(_especes):
+        for _k, _n in enumerate(_noms):
+            _y = _j * 3 + _k
+            _m, _bas, _haut = (100 * _v for _v in especes_cl[_n][_esp])
+            _ax.barh(_y, _m, height=0.7, color=_couleurs[_n], xerr=[[_m - _bas], [_haut - _m]], capsize=3,
+                     label=_n if _j == 0 else None)
+            _ax.annotate(f"{_m:.0f} %", (_haut, _y), xytext=(4, 0), textcoords="offset points", va="center", fontsize=8)
+    _ax.set_yticks([_j * 3 + 0.5 for _j in range(len(_especes))], [f"{_e} reconnus" for _e in _especes])
+    _ax.invert_yaxis()
+    _ax.set_xlim(0, 112)
+    _ax.set_xlabel("part reconnue en validation (%), intervalle à 95 %")
+    _ax.set_title("Chats et chiens reconnus par la baseline et par resnet18", fontsize=10)
+    _ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.28), ncol=2, frameon=False)
+    _ax.tick_params(labelsize=8)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(f"""
+    J'entraîne une baseline du même type, avec les mêmes descriptions et le même réglage C, à séparer les chats des
+    chiens, puis je compte la part des {especes_cl["n_chats"]} chats et des {especes_cl["n_chiens"]} chiens de
+    validation qu'elle reconnaît. Pour resnet18, je regroupe par espèce les races qu'il prédit. L'intervalle à 95 %
+    vient de {n_tirages_fe} tirages avec remise parmi les images de chaque espèce. Répondre toujours « chien »
+    reconnaîtrait tous les chiens et aucun chat.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    classes,
+    cout_cl,
+    ecart_c_cl,
+    especes_cl,
+    gflops_fe,
+    ic_cl,
+    ic_fe,
+    imagenet_cl,
+    mo,
+    n_sv_cl,
+    ops_cl,
+    parties_cl,
+    y_tr,
+    y_va,
+):
+    # J'insère dans mes réponses les chiffres calculés plus haut.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _rn = ic_fe["resnet18"][0]
+    _erreurs_rn = max(1 - _rn, 0.5 / len(y_va))  # jamais nul, données synthétiques
+    _ops = {n: gflops_fe[n] * 1e9 / ops_cl for n in gflops_fe}
+    _total = {n: sum(cout_cl[n].values()) for n in cout_cl}
+    _temps = {n: _total[n] / _total["baseline"] for n in ("resnet18", "deit_tiny")}
+    _b, _r, _g = especes_cl["baseline"], especes_cl["resnet18"], especes_cl["gain"]
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
-    3. ...
+    #### 1
+
+    Sur la validation, le deep learning devance nettement la baseline, avec {_pc(_rn)} % de bonnes réponses pour
+    resnet18 contre {_pc(ic_cl[0])} % pour la baseline sur {len(y_va)} images, soit un écart de {_pc(_rn - ic_cl[0])}
+    points en faveur du deep learning. L'intervalle à 95 % de la baseline, de {_pc(ic_cl[1])} à {_pc(ic_cl[2])} %, est
+    bien plus étroit que cet écart. Le réglage C, choisi sur la validation pour la seule baseline, ne fait varier son
+    résultat que de {ecart_c_cl} images entre C = 1 et C = 1000, et n'explique donc rien de l'écart.
+
+    Oui, cet écart justifie le coût de calcul, car la baseline se trompe sur {_pc(1 - ic_cl[0], 0)} % des images
+    contre {_pc(1 - _rn)} % pour resnet18, soit {_n((1 - ic_cl[0]) / _erreurs_rn, 0)} fois plus d'erreurs, ce qui la
+    rend inutilisable quel que soit son prix. Les réseaux demandent de {_n(min(_ops.values()), 0)} à
+    {_n(max(_ops.values()), 0)} fois plus d'opérations par image qu'elle (premier graphique de cette étape), un compte
+    qui vaut sur toute machine, mais cela reste {_n(gflops_fe["resnet18"])} milliards d'opérations pour resnet18, ce
+    qu'un processeur ordinaire traite en bien moins d'une seconde. Sur un fil de calcul de mon Mac, resnet18 et
+    deit_tiny ne prennent d'ailleurs que {_n(min(_temps.values()))} à {_n(max(_temps.values()))} fois plus de temps
+    que la baseline, car ce processeur exécute très vite leurs calculs matriciels. Ce rapport de temps dépend de la
+    machine, alors que celui des opérations se transpose d'un processeur à l'autre.
+
+    Cet écart vaut pour ces races, pas pour n'importe quel domaine. Au moins {imagenet_cl} des {len(classes)} races
+    ont une catégorie à leur nom dans ImageNet, où les réseaux ont appris à décrire les images, alors que la baseline
+    part de {len(y_tr) // len(classes)} images par race. Sur des images qu'ImageNet ne couvre pas, l'écart serait sans
+    doute plus faible. La baseline garde en outre la description de ses {n_sv_cl} images d'entraînement pour prédire,
+    si bien que son coût grandit avec les données, ce qui n'est pas le cas d'un réseau.
+
+    #### 2
+
+    Non, je fais l'hypothèse que ces descripteurs ne distinguent pas deux races proches, puisqu'ils séparent à peine
+    les chats des chiens. Entraînée à séparer seulement les chats des chiens, la baseline reconnaît
+    {_pc(_b["chats"][0], 0)} % des chats, avec un intervalle à 95 % de {_pc(_b["chats"][1], 0)} à
+    {_pc(_b["chats"][2], 0)} %, et {_pc(_b["chiens"][0], 0)} % des chiens, alors que
+    resnet18 en reconnaît {_pc(min(_r["chats"][0], _r["chiens"][0]), 0)} % ou plus (second graphique de cette étape).
+    Elle ne fait que {_pc(_g[0], 0)} points de mieux que répondre toujours « chien », avec un intervalle de
+    {_pc(_g[1], 0)} à {_pc(_g[2], 0)} points. Une baseline qui prend un chat sur deux pour un chien a donc peu de
+    chances de séparer deux races de la même espèce.
+
+    Ce que ces descripteurs captent explique cette faiblesse. Sur les {len(classes)} races, la couleur seule donne
+    {_pc(parties_cl["couleur"])} % de bonnes réponses, les contours seuls {_pc(parties_cl["contours"])} % et les deux
+    réunis {_pc(ic_cl[0])} %, si bien que la couleur n'ajoute presque rien aux contours. Les histogrammes de couleur ne disent pas où se trouve chaque couleur, et les
+    contours sont lus dans une grille fixe, alors que la position, la taille et la pose de l'animal changent d'une photo
+    à l'autre. Une même case de la grille décrit ainsi tantôt une oreille, tantôt le fond.
+
+    Mon hypothèse est que les races les plus confondues auront la même robe et une silhouette voisine, comme
+    deux chats gris à poil court ou deux terriers de même couleur. Pour la baseline, deux telles races donnent les mêmes
+    histogrammes et des contours que la grille ne sait pas aligner.
+
+    #### 3
+
+    La baseline suffirait pour un problème à quelques classes qui diffèrent par leur couleur d'ensemble ou leur forme
+    grossière, photographiées dans des conditions fixes. Je pense au tri de pièces mécaniques ou de fruits sur un tapis roulant,
+    sous une caméra et un éclairage fixes, où chaque objet arrive toujours au même endroit et sous le même angle.
+
+    Ces descripteurs échouent ici parce que des races proches se ressemblent par la couleur et la silhouette et que
+    l'animal bouge dans l'image, deux obstacles qui disparaissent quand les classes diffèrent par la couleur et que
+    l'objet est toujours cadré de la même façon.
+
+    Dans ce cas, la baseline demande de {_n(min(_ops.values()), 0)} à {_n(max(_ops.values()), 0)} fois moins
+    d'opérations que les trois réseaux de cette étape, s'entraîne sur quelques centaines d'images et ne demande aucun
+    réseau pré-entraîné. Sa limite tient aux conditions
+    de prise de vue. Un changement d'éclairage déplace surtout les histogrammes de couleur, car les contours sont
+    normalisés par bloc, et un changement de fond, de position ou d'angle déplace les deux.
     """)
     return
 
