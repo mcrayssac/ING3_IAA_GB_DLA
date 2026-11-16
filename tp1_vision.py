@@ -1563,8 +1563,14 @@ def _(mo):
 @app.function
 def geler_backbone(modele, n_etages_degeles):
     """Gèle tout sauf les n derniers étages de modele.features et modele.classifier. Renvoie le modèle."""
-    # TODO 3
-    raise NotImplementedError("À compléter")
+    for p in modele.parameters():
+        p.requires_grad = False
+    if n_etages_degeles > 0:  # features[-0:] renverrait tout
+        for p in modele.features[-n_etages_degeles:].parameters():
+            p.requires_grad = True
+    for p in modele.classifier.parameters():
+        p.requires_grad = True
+    return modele
 
 
 @app.cell(hide_code=True)
@@ -1593,8 +1599,15 @@ def _(mo):
 @app.function
 def creer_optimiseur(modele, lr_tete, lr_backbone):
     """Renvoie un AdamW avec un learning rate pour la tête et un autre pour le backbone dégelé."""
-    # TODO 4
-    raise NotImplementedError("À compléter")
+    import torch
+
+    tete = list(modele.classifier.parameters())
+    ids_tete = {id(p) for p in tete}
+    backbone = [p for p in modele.parameters() if p.requires_grad and id(p) not in ids_tete]
+    groupes = [{"params": tete, "lr": lr_tete}]
+    if backbone:
+        groupes.append({"params": backbone, "lr": lr_backbone})
+    return torch.optim.AdamW(groupes, weight_decay=1e-4)
 
 
 @app.cell(hide_code=True)
@@ -1622,8 +1635,25 @@ def _(mo):
 @app.function
 def entrainer_une_epoque(modele, chargeur, optimiseur, critere, appareil):
     """Entraîne le modèle sur un passage complet du chargeur. Renvoie la perte moyenne (float)."""
-    # TODO 5
-    raise NotImplementedError("À compléter")
+    import torch.nn as nn
+
+    modele.train()
+    for m in modele.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.eval()  # statistiques d'ImageNet gardées
+    for etage in getattr(modele, "features", ()):
+        if not any(p.requires_grad for p in etage.parameters()):
+            etage.eval()  # gelé, comme à l'étape 4
+    somme, n = 0.0, 0
+    for x, y in chargeur:
+        x, y = x.to(appareil), y.to(appareil)
+        optimiseur.zero_grad()
+        perte = critere(modele(x), y)
+        perte.backward()
+        optimiseur.step()
+        somme += perte.item() * len(y)
+        n += len(y)
+    return somme / n
 
 
 @app.cell(hide_code=True)
@@ -1755,20 +1785,320 @@ def _(historique_ft, mo, plt):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    **Votre réponse :** reportez ici chaque configuration testée et son résultat, puis concluez.
-
-    | Étages dégelés | Époques | LR tête | LR backbone | Accuracy de validation | Durée |
-    |---|---|---|---|---|---|
-    | 0 | | | | | |
-    | | | | | | |
-
-    Conclusion (à résolution égale, dégeler des étages vaut-il son coût par rapport à la tête seule ? Les écarts
-    dépassent-ils l'incertitude de mesure ? Comment le résultat se situe-t-il par rapport au meilleur score de
-    l'étape 4 ? Quelle configuration retenez-vous ?) : ...
+    ### Mes fonctions
     """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def suivre_mode(modele, modules, mode):
+        """Avant chaque passage avant, je mets chaque module donné dans le mode demandé, ou dans celui du modèle
+        entier quand mode vaut None, et je renvoie le modèle."""
+        def _regler(module, _entree):
+            module.train(modele.training if mode is None else mode)  # rien renvoyé, entrée intacte
+
+        for module in modules:
+            module.register_forward_pre_hook(_regler)
+        return modele
+
+    return (suivre_mode,)
+
+
+@app.cell(hide_code=True)
+def _(classes, nn, np, suivre_mode, time, torch, tp, y_va):
+    def entrainer_config(protocole, n, lr_backbone, graine, ds_tr, ds_va, epoques=6):
+        """Je refais l'entraînement de la cellule étant prévue pour l'entrainement pour une configuration, dans le
+        même ordre, avec le protocole demandé pour les BatchNorm et les étages gelés. Je renvoie par époque la perte, le taux de bonnes réponses en
+        validation et la durée d'entraînement et de validation, puis les réponses justes de la dernière époque."""
+        from torchvision.ops import StochasticDepth
+
+        appareil = tp.appareil()
+        tp.fixer_graine(graine)
+        chargeur = torch.utils.data.DataLoader(ds_tr, batch_size=32, shuffle=True, num_workers=0)
+        modele = tp.charger_modele("efficientnet_b0")
+        modele.classifier = nn.Sequential(nn.Dropout(0.2), nn.Linear(1280, len(classes)))
+        modele = geler_backbone(modele, n).to(appareil)
+        geles = [e for e in modele.features if not any(p.requires_grad for p in e.parameters())]
+        bn = [m for m in modele.modules() if isinstance(m, nn.BatchNorm2d)]
+        dans_geles = [m for e in geles for m in e.modules()]
+        suivis = {"prof": bn + geles, "fixe": [],  # modules qui suivent le modèle
+                  "bn_geles": [m for m in dans_geles if isinstance(m, StochasticDepth)],
+                  "sd_geles": [m for m in dans_geles if isinstance(m, nn.BatchNorm2d)]}[protocole]
+        suivre_mode(modele, suivis, None)
+        optimiseur = creer_optimiseur(modele, 3e-3, lr_backbone)
+        critere = nn.CrossEntropyLoss(label_smoothing=0.1)
+        attendu = np.asarray(y_va)
+        pertes, taux, durees = [], [], []
+        for _ in range(epoques):
+            debut = time.perf_counter()
+            pertes.append(entrainer_une_epoque(modele, chargeur, optimiseur, critere, appareil))
+            predit, _ = tp.predire(modele, ds_va)
+            durees.append(time.perf_counter() - debut)
+            taux.append(float(np.mean(predit == attendu)))
+        return {"perte": pertes, "taux": taux, "duree": durees, "justes": predit == attendu,
+                "entrainables": tp.nombre_parametres(modele, entrainables=True)}
+
+    return (entrainer_config,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_grille_ft6 = mo.ui.run_button(label="Lancer ma grille (environ 16 minutes sur mon Mac)")
+    bouton_grille_ft6
+    return (bouton_grille_ft6,)
+
+
+@app.cell(hide_code=True)
+def _(
+    LogisticRegression,
+    StandardScaler,
+    bouton_grille_ft6,
+    entrainer_config,
+    img_tr,
+    img_va,
+    make_pipeline,
+    mo,
+    np,
+    tp,
+    y_tr,
+    y_va,
+):
+    # J'entraîne une fois mes deux séries, la vérification des taux et les deux contrôles, puis je relis le cache.
+    _cache = tp.charger_cache("tp1_ft6_grille")
+    mo.stop(_cache is None and not tp.lance(bouton_grille_ft6), mo.md("Cliquez sur le bouton pour lancer ma grille."))
+    if _cache is None:
+        _ds_tr = tp.DatasetImages(img_tr, y_tr, tp.transformation(160, augmentation=True), pre_redim=184)
+        _ds_va = tp.DatasetImages(img_va, y_va, tp.transformation(160), pre_redim=184)
+        entrainer_config("fixe", 0, 3e-4, 0, _ds_tr, _ds_va, epoques=1)  # échauffement de la puce
+        _plan = ([(_p, _n, 3e-4) for _p in ("prof", "fixe") for _n in range(5)]
+                 + [("fixe", _n, _lr) for _lr in (1e-3, 1e-4, 3e-5) for _n in (2, 4)]
+                 + [(_p, 0, 3e-4) for _p in ("bn_geles", "sd_geles")])
+        _graines = range(1 if tp.MODE_TEST else 3)
+        _runs = [(_p, _n, _lr, _g, entrainer_config(_p, _n, _lr, _g, _ds_tr, _ds_va))
+                 for _p, _n, _lr in mo.status.progress_bar(_plan, title="Ma grille") for _g in _graines]
+        _m = retirer_tete(tp.charger_modele("efficientnet_b0"))
+        _e_tr = tp.extraire_embeddings(_m, tp.DatasetImages(img_tr, y_tr, tp.transformation(160)))
+        _e_va = tp.extraire_embeddings(_m, tp.DatasetImages(img_va, y_va, tp.transformation(160)))
+        _clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.5)).fit(_e_tr, y_tr)
+        tp.sauver_cache("tp1_ft6_grille",
+                        protocole=np.array([_r[0] for _r in _runs]), etages=np.array([_r[1] for _r in _runs]),
+                        lr=np.array([_r[2] for _r in _runs]), graine=np.array([_r[3] for _r in _runs]),
+                        **{_k: np.array([_r[4][_k] for _r in _runs]) for _k in _runs[0][4]},
+                        fe160=_clf.predict(_e_va) == np.asarray(y_va))
+        _cache = tp.charger_cache("tp1_ft6_grille")
+    grille_ft6 = {}
+    for _i in range(len(_cache["protocole"])):
+        _cle = (str(_cache["protocole"][_i]), int(_cache["etages"][_i]), float(_cache["lr"][_i]))
+        grille_ft6.setdefault(_cle, {_k: [] for _k in ("perte", "taux", "duree", "justes", "entrainables")})
+        for _k in grille_ft6[_cle]:
+            grille_ft6[_cle][_k].append(_cache[_k][_i])
+    grille_ft6 = {_c: {_k: np.array(_v) for _k, _v in _d.items()} for _c, _d in grille_ft6.items()}
+    fe160_ft6 = _cache["fe160"]
+    mo.md(f"Ma grille compte {len(_cache['protocole'])} entraînements de {_cache['taux'].shape[1]} époques.")
+    return fe160_ft6, grille_ft6
+
+
+@app.cell(hide_code=True)
+def _(classes, fe160_ft6, grille_ft6, intervalle, n_tirages_fe, nn, np, tp, torch):
+    # Je résume ma grille par configuration, je calcule les écarts appariés et le coût d'un pas d'entraînement.
+    from torch.utils.flop_counter import FlopCounterMode as _Compteur
+
+    _tirages = np.random.default_rng(0).integers(0, len(fe160_ft6), (n_tirages_fe, len(fe160_ft6)))  # tirages de l'étape 4
+    resume_ft6 = {_c: {"taux": _r["taux"][:, -1], "ic": intervalle(_r["justes"].mean(axis=0), _tirages),
+                       "duree": float(_r["duree"].sum(axis=1).mean()),
+                       "entrainables": int(_r["entrainables"][0]), "epoques": _r["taux"].shape[1]}
+                  for _c, _r in grille_ft6.items()}
+    _justes = {_c: _r["justes"].mean(axis=0) for _c, _r in grille_ft6.items()}  # moyenne sur les graines
+    _justes["fe160"] = fe160_ft6.astype(float)
+    _paires = {"bn": (("fixe", 0, 3e-4), ("prof", 0, 3e-4)), "fe160": (("fixe", 0, 3e-4), "fe160")}
+    _paires.update({(_p, _n): ((_p, _n, 3e-4), (_p, 0, 3e-4)) for _p in ("prof", "fixe") for _n in range(1, 5)})
+    _paires.update({("lr", _lr): (("fixe", 4, _lr), ("fixe", 0, 3e-4)) for _lr in (1e-3, 1e-4)})
+    ecarts_ft6 = {_k: intervalle(_justes[_a] - _justes[_b], _tirages) for _k, (_a, _b) in _paires.items()}
+    _m = tp.charger_modele("efficientnet_b0").cpu().eval()
+    _x, _par_etage = torch.zeros(1, 3, 160, 160), []
+    with torch.no_grad():
+        for _etage in _m.features:
+            with _Compteur(display=False) as _c:
+                _x = _etage(_x)
+            _par_etage.append(_c.get_total_flops() / 1e9)
+    _tete = 2 * 1280 * len(classes) / 1e9
+    cout_ft6 = {_n: {"entrainables": resume_ft6[("fixe", _n, 3e-4)]["entrainables"],
+                     "gflops": sum(_par_etage) + _tete + 2 * (sum(_par_etage[len(_par_etage) - _n:]) + _tete)}
+                for _n in range(5)}  # rétropropagation, deux fois l'avant
+    return cout_ft6, ecarts_ft6, resume_ft6
+
+
+@app.cell(hide_code=True)
+def _(grille_ft6, historique_ft, np, tp):
+    # Je vérifie que le dernier entraînement du prof est bien ma configuration retenue, graine 0 comprise.
+    _cfg = historique_ft["config"]
+    retenu_ft6 = None if tp.MODE_TEST else bool(
+        _cfg["étages dégelés"] == 0 and _cfg["époques"] == 6 and _cfg["lr tête"] == "3e-3"
+        and np.allclose(historique_ft["accuracy"], grille_ft6[("fixe", 0, 3e-4)]["taux"][0]))
+    return (retenu_ft6,)
+
+
+@app.cell(hide_code=True)
+def _(fe160_ft6, ic_fe, mo, plt, resume_ft6):
+    # Je trace le taux à la dernière époque selon les étages dégelés, pour les deux protocoles.
+    _series = {"fixe": ("#2a78d6", "BatchNorm et étages gelés figés"), "prof": ("#eb6834", "protocole du cours")}
+    _fig, _ax = plt.subplots(figsize=(7.5, 3.8))
+    for _p, (_couleur, _nom) in _series.items():
+        _etages = sorted(_c[1] for _c in resume_ft6 if _c[0] == _p and _c[2] == 3e-4)
+        _ax.plot(_etages, [100 * resume_ft6[(_p, _n, 3e-4)]["taux"].mean() for _n in _etages], marker="o", lw=2,
+                 color=_couleur, label=_nom)
+        for _n in _etages:
+            _v = 100 * resume_ft6[(_p, _n, 3e-4)]["taux"]
+            _ax.scatter([_n] * len(_v), _v, color=_couleur, s=14, alpha=0.45, zorder=3)  # une graine
+    for _valeur, _style, _nom in ((fe160_ft6.mean(), "--", "méthode de l'étape 4, 160 px"),
+                                 (ic_fe["efficientnet_b0"][0], ":", "méthode de l'étape 4, 224 px")):
+        _ax.axhline(100 * _valeur, color="gray", ls=_style, lw=1)
+        _ax.annotate(_nom, (1.5, 100 * _valeur), xytext=(0, 3), textcoords="offset points", va="bottom",
+                     ha="center", fontsize=8, color="gray")  # au-dessus de la ligne
+    _ax.set_xticks(range(5))
+    _ax.set_ylim(top=97)  # place pour les étiquettes
+    _ax.set_xlabel("étages dégelés")
+    _ax.set_ylabel("bonnes réponses en validation (%)")
+    _ax.set_title("Taux de bonnes réponses selon les étages dégelés et le protocole des BatchNorm", fontsize=10)
+    _ax.legend(fontsize=8, loc="lower right")
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(r"""
+    Chaque petit point est un entraînement de 6 époques avec une graine, et chaque ligne relie la moyenne des trois
+    graines. Dans le protocole du cours, tout le réseau est en mode entraînement, si bien que chaque BatchNorm normalise
+    les lots avec leurs propres statistiques et met à jour ses statistiques mémorisées, y compris dans les étages gelés.
+    Dans le mien, toutes les BatchNorm et les étages gelés restent en mode évaluation, ce qui coupe aussi la stochastic
+    depth du réseau gelé, et seuls les poids dégelés apprennent. Les lignes grises donnent la méthode de l'étape 4, vecteurs figés et régression logistique, à 160 et à
+    224 pixels.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(fe160_ft6, grille_ft6, mo, np, plt):
+    # Je trace la tête seule époque par époque, avec les deux contrôles qui séparent BatchNorm et stochastic depth.
+    _series = {"fixe": ("#2a78d6", "BatchNorm et étages gelés figés"), "prof": ("#eb6834", "protocole du cours"),
+               "bn_geles": ("#1baf7a", "seules les BatchNorm du réseau gelé figées"),
+               "sd_geles": ("#eda100", "seule la stochastic depth du réseau gelé coupée")}
+    _fig, _ax = plt.subplots(figsize=(7.5, 3.6))
+    for _p, (_couleur, _nom) in _series.items():
+        _taux = 100 * grille_ft6[(_p, 0, 3e-4)]["taux"]
+        _epoques = np.arange(1, _taux.shape[1] + 1)
+        for _k, _t in enumerate(_taux):
+            _ax.plot(_epoques, _t, color=_couleur, lw=1.2, alpha=0.8, label=_nom if _k == 0 else None)
+    _ax.axhline(100 * fe160_ft6.mean(), color="gray", ls="--", lw=1, label="méthode de l'étape 4, 160 px")
+    _ax.set_xticks(_epoques)
+    _ax.set_xlabel("époque")
+    _ax.set_ylabel("bonnes réponses en validation (%)")
+    _ax.set_title("Tête seule, époque par époque, selon ce qui reste figé dans le réseau gelé", fontsize=10)
+    _ax.legend(fontsize=7, loc="center right")
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(r"""
+    Chaque ligne est un entraînement de la tête seule avec une graine. Les deux contrôles ne changent qu'un mécanisme
+    du réseau gelé. Dans l'un, seules ses BatchNorm sont figées et sa stochastic depth reste active. Dans l'autre, seule
+    sa stochastic depth est coupée et ses BatchNorm restent en mode entraînement.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    cout_ft6,
+    ecarts_ft6,
+    fe160_ft6,
+    historique_ft,
+    ic_fe,
+    mo,
+    resume_ft6,
+    retenu_ft6,
+):
+    # J'insère dans le tableau du prof et dans ma conclusion les chiffres calculés plus haut.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _lr = {3e-4: "3e-4", 1e-3: "1e-3", 1e-4: "1e-4", 3e-5: "3e-5"}
+    _noms = {"prof": "cours", "fixe": "BatchNorm et étages gelés figés",
+             "bn_geles": "contrôle, seules les BatchNorm du réseau gelé figées",
+             "sd_geles": "contrôle, seule la stochastic depth du réseau gelé coupée"}
+    _ligne = lambda c, r: (f"| {_noms[c[0]]} | {c[1]} | {r['epoques']} | 3e-3 | {_lr[c[2]]} | "
+                           f"{_pc(r['taux'].mean())} % ({_pc(r['taux'].min())} à {_pc(r['taux'].max())}) | "
+                           f"{_n(r['duree'], 0)} s |")
+    _tableau = "\n    ".join(_ligne(c, r) for c, r in resume_ft6.items())  # même retrait que le texte
+    _t = lambda p, k=0, lr=3e-4: resume_ft6[(p, k, lr)]["taux"].mean()
+    _fixes = [_t("fixe", k) for k in range(1, 5)]
+    _ec = lambda k: [_n(100 * v) for v in ecarts_ft6[k]]
+    _bornes = [100 * ecarts_ft6[("fixe", k)][i] for k in range(1, 5) for i in (1, 2)]
+    _demi = lambda p: 100 * (resume_ft6[(p, 0, 3e-4)]["ic"][2] - resume_ft6[(p, 0, 3e-4)]["ic"][1]) / 2
+    _graines = max(r["taux"].max() - r["taux"].min() for r in resume_ft6.values())
+    _alerte = [mo.callout(mo.md("Le dernier entraînement de la cellule étant prévue pour l'entrainement n'est pas "
+                                "la configuration retenue. Relancez-la avec 0 étage dégelé, 6 époques et 3e-3."), kind="warn")] if retenu_ft6 is False else []
+    mo.vstack(_alerte + [mo.md(f"""
+    **Votre réponse :**
+
+    J'ai entraîné chaque configuration avec les graines 0, 1 et 2. Le taux est la moyenne des trois graines en
+    validation, avec leur minimum et leur maximum, et la durée couvre les 6 époques, entraînement et validation
+    compris, sur la puce graphique de mon Mac. La dernière ligne est le modèle retenu, entraîné en dernier dans la
+    cellule étant prévue pour l'entrainement.
+
+    | Protocole | Étages dégelés | Époques | LR tête | LR backbone | Accuracy de validation | Durée |
+    |---|---|---|---|---|---|---|
+    {_tableau}
+    | BatchNorm et étages gelés figés, retenu, graine 0 | {historique_ft["config"]["étages dégelés"]} | {historique_ft["config"]["époques"]} | {historique_ft["config"]["lr tête"]} | {historique_ft["config"]["lr backbone"]} | {_pc(historique_ft["accuracy"][-1])} % | {historique_ft["durée (s)"]} s |
+
+    **Conclusion**
+
+    Non, à résolution égale, dégeler des étages ne vaut pas son coût une fois les BatchNorm et les étages gelés figés.
+    La tête seule y atteint {_pc(_t("fixe"))} % et dégeler 1 à 4 étages donne {_pc(min(_fixes))} à
+    {_pc(max(_fixes))} %, alors que cela demande jusqu'à {_n(cout_ft6[4]["gflops"] / cout_ft6[0]["gflops"])} fois plus
+    d'opérations par image d'entraînement et {_n(cout_ft6[4]["entrainables"] / cout_ft6[0]["entrainables"], 0)} fois
+    plus de poids entraînables. Le protocole du cours renverse cette lecture, car la tête seule y tombe à
+    {_pc(_t("prof"))} % et chaque étage dégelé regagne des points, jusqu'à {_pc(_t("prof", 4))} % à 4 étages (premier
+    graphique de cette étape). Dégeler y répare donc en partie ce que les BatchNorm en mode entraînement abîment, et
+    ce sont bien elles, puisque figer les seules BatchNorm du réseau gelé rend {_pc(_t("bn_geles"))} % à la tête seule
+    quand couper sa seule stochastic depth la laisse à {_pc(_t("sd_geles"))} % (second graphique de cette étape). Aucun
+    des learning rates proposés pour le backbone ne fait mieux, puisque 4 étages dégelés donnent au mieux
+    {_pc(_t("fixe", 4, 1e-4))} % à 1e-4, un écart de {_ec(("lr", 1e-4))[0]} point avec la tête seule dont l'intervalle
+    va de {_ec(("lr", 1e-4))[1]} à {_ec(("lr", 1e-4))[2]} points.
+
+    Seuls les écarts liés au protocole des BatchNorm et à un learning rate trop fort dépassent l'incertitude de
+    mesure. Elle a deux sources, les {len(fe160_ft6)} images de validation, qui donnent environ ±{_n(_demi("fixe"))}
+    points autour de {_pc(_t("fixe"), 0)} % et ±{_n(_demi("prof"))} points autour de {_pc(_t("prof"), 0)} %, et la
+    graine, qui déplace une même configuration jusqu'à {_pc(_graines)} points. Sur les mêmes images et en moyenne sur
+    les graines, l'écart de {_ec("bn")[0]} points entre les deux protocoles pour la tête seule a un intervalle à 95 %
+    de {_ec("bn")[1]} à {_ec("bn")[2]} points, celui de {_ec(("prof", 4))[0]} points entre 4 étages et la tête seule
+    dans le protocole du cours va de {_ec(("prof", 4))[1]} à {_ec(("prof", 4))[2]}, et 4 étages entraînés à 1e-3
+    perdent {_n(-100 * ecarts_ft6[("lr", 1e-3)][0])} points, avec un intervalle de
+    {_n(-100 * ecarts_ft6[("lr", 1e-3)][2])} à {_n(-100 * ecarts_ft6[("lr", 1e-3)][1])} points de perte. Avec les
+    BatchNorm et les étages gelés figés et un learning rate de 3e-4, l'écart entre chaque profondeur et la tête seule
+    a au contraire un intervalle qui contient zéro, de {_n(min(_bornes))} à {_n(max(_bornes))} points au plus large.
+
+    Le résultat reste sous le meilleur score de l'étape 4, {_pc(_t("fixe"))} % pour la tête seule contre
+    {_pc(ic_fe["efficientnet_b0"][0])} % pour efficientnet_b0 à 224 pixels. La résolution explique l'essentiel de cet
+    écart, puisque la méthode de l'étape 4 ne donne plus que {_pc(fe160_ft6.mean())} % à 160 pixels. La tête seule
+    reste {_n(-100 * ecarts_ft6["fe160"][0])} point sous elle, avec un intervalle de
+    {_n(-100 * ecarts_ft6["fe160"][2])} à {_n(-100 * ecarts_ft6["fe160"][1])} points pour cet écart, qui contient
+    zéro. À résolution égale, entraîner la tête seule ne fait donc pas mieux, de façon mesurable, qu'une régression
+    logistique sur les vecteurs figés de l'étape 4.
+
+    Je retiens la tête seule avec les BatchNorm et les étages gelés figés, 6 époques et un learning rate de 3e-3, car
+    c'est la moins coûteuse des configurations que je ne peux pas départager. Entraînée en dernier dans la cellule
+    étant prévue pour l'entrainement avec la graine 0, elle atteint {_pc(historique_ft["accuracy"][-1])} % en
+    validation, pour une moyenne de {_pc(_t("fixe"))} % sur les trois graines de sa configuration. Elle n'entraîne que
+    {_n(cout_ft6[0]["entrainables"] / 1e6, 2)} million de poids et coûte {_n(cout_ft6[0]["gflops"], 2)} milliard
+    d'opérations par image d'entraînement, contre {_n(cout_ft6[4]["entrainables"] / 1e6, 2)} millions et
+    {_n(cout_ft6[4]["gflops"], 2)} milliard avec 4 étages dégelés. Sur mon Mac, ses {historique_ft["config"]["époques"]}
+    époques prennent {historique_ft["durée (s)"]} s.
+    """)])
     return
 
 
