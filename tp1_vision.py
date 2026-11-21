@@ -2183,8 +2183,9 @@ def _(mo):
 @app.function
 def paires_les_plus_confondues(matrice, noms, k=5):
     """matrice[i, j] = nombre d'images de classe i prédites j. Renvoie [(nom_i, nom_j, nombre), ...]."""
-    # TODO 6
-    raise NotImplementedError("À compléter")
+    paires = [(noms[i], noms[j], int(matrice[i, j])) for i in range(len(noms)) for j in range(len(noms))
+              if i != j and matrice[i, j] > 0]
+    return sorted(paires, key=lambda p: -p[2])[:k]  # tri stable, égalités gardées
 
 
 @app.cell(hide_code=True)
@@ -2212,14 +2213,249 @@ def _(classes, ds_test_ft, matrice_ft, mo, np, ok_todo6, pred_ft, tp, y_te):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    **Votre réponse :** ces confusions sont-elles compréhensibles pour un humain ? Quelles pistes (données,
-    résolution, modèle) proposeriez-vous pour les réduire ? Elles seraient à évaluer sur la validation, puis sur
-    un nouveau jeu de test.
+    ### Mes fonctions
+    """)
+    return
 
-    ...
+
+@app.cell(hide_code=True)
+def _(np):
+    def bilan_erreurs(y_vrai, y_predit, chats):
+        """Je compte les erreurs, celles qui confondent un chat et un chien, et la part d'erreurs entre espèces
+        qu'aurait une mauvaise réponse tirée au hasard parmi les autres races. chats dit pour chaque race si c'est un
+        chat."""
+        y_vrai, y_predit, chats = np.asarray(y_vrai), np.asarray(y_predit), np.asarray(chats)
+        erreurs = y_vrai != y_predit
+        n_chats, n = int(chats.sum()), len(chats)
+        hasard = np.where(chats[y_vrai[erreurs]], n - n_chats, n_chats) / (n - 1)  # autre espèce parmi les autres
+        return {"erreurs": int(erreurs.sum()), "entre_especes": int((erreurs & (chats[y_vrai] != chats[y_predit])).sum()),
+                "hasard": float(hasard.mean()) if erreurs.any() else 0.0}
+
+    return (bilan_erreurs,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    bilan_erreurs,
+    classes,
+    descripteurs_classiques,
+    img_te,
+    matrice_ft,
+    np,
+    pred_ft,
+    svm_classique,
+    tp,
+    y_te,
+):
+    # Je mesure la part d'erreurs entre espèces et je compte les confusions dans les deux sens.
+    _noms_chats = {"Abyssinian", "Bengal", "Birman", "Bombay", "British Shorthair", "Egyptian Mau", "Maine Coon",
+                   "Persian", "Ragdoll", "Russian Blue", "Siamese", "Sphynx"}
+    _chats = np.array([_c in _noms_chats for _c in classes])
+    _chats = _chats if _chats.any() else np.arange(len(classes)) < len(classes) // 3  # données synthétiques
+    _y, _p = np.asarray(y_te), np.asarray(pred_ft)
+    _ds = tp.DatasetImages(img_te, y_te, transform=lambda x: x)
+    _base = svm_classique.predict(np.stack([descripteurs_classiques(_ds.image_brute(_i)) for _i in range(len(_ds))]))
+    _taux = float(np.mean(_p == _y))
+    _demi = 1.96 * np.sqrt(_taux * (1 - _taux) / len(_y))  # formule de l'énoncé
+    _cases = lambda pr: np.bincount(_y[_y != pr] * len(classes) + pr[_y != pr], minlength=len(classes) ** 2)
+    test_t7 = {"taux": _taux, "ic": (_taux - _demi, _taux + _demi), "n": len(_y), "n_classes": len(classes),
+               "modele": bilan_erreurs(_y, _p, _chats), "baseline": bilan_erreurs(_y, _base, _chats),
+               "cases": {_k: (int((_cases(_v) > 0).sum()), int(_cases(_v).max(initial=0)))  # cases hors diagonale
+                         for _k, _v in (("modele", _p), ("baseline", _base))}}
+    _m = np.asarray(matrice_ft)
+    _deux = [(classes[_i], classes[_j], int(_m[_i, _j]), int(_m[_j, _i])) for _i in range(len(classes))
+             for _j in range(_i + 1, len(classes)) if _m[_i, _j] + _m[_j, _i] > 0]
+    _deux = sorted(_deux, key=lambda _q: -(_q[2] + _q[3]))
+    paires_t7 = {"toutes": _deux, "principales": [_q for _q in _deux if _q[2] + _q[3] >= 4]}
+    return paires_t7, test_t7
+
+
+@app.cell(hide_code=True)
+def _(classes, ds_test_ft, mo, np, paires_t7, pred_ft, tp, y_te):
+    # Je montre une erreur de chaque paire principale à côté d'une vraie image de la race prédite.
+    _y, _p = np.asarray(y_te), np.asarray(pred_ft)
+    _imgs, _titres = [], []
+    for _a, _b, _ab, _ba in paires_t7["principales"]:
+        _vrai, _predit = (_a, _b) if _ab >= _ba else (_b, _a)  # sens le plus fréquent
+        _i = np.flatnonzero((_y == classes.index(_vrai)) & (_p == classes.index(_predit)))[0]
+        _r = np.flatnonzero(_y == classes.index(_predit))[0]
+        _imgs += [ds_test_ft.image_brute(_i), ds_test_ft.image_brute(_r)]
+        _titres += [f"réel {_vrai}\nprédit {_predit}", f"vrai {_predit}"]
+    (mo.vstack([mo.md("Pour chaque paire confondue au moins 4 fois, à gauche une erreur du modèle sur le test, à droite "
+                      "une vraie image de la race qu'il a prédite."), tp.grille(_imgs, _titres, n_col=4, taille=2.2)])
+     if _imgs else mo.md("Aucune paire n'est confondue 4 fois ou plus."))
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    LogisticRegression,
+    StandardScaler,
+    img_tr,
+    img_va,
+    intervalle,
+    make_pipeline,
+    modele_ft,
+    n_tirages_fe,
+    np,
+    tp,
+    y_tr,
+    y_va,
+):
+    # Je mesure sur la validation seule les pistes de la résolution et des données, puis je garde le résultat.
+    _ytr, _yva = np.asarray(y_tr), np.asarray(y_va)
+    _rl = lambda: make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.5))
+    _cache = tp.charger_cache("tp1_pistes_t7")
+    if _cache is None:
+        _e224 = tp.charger_cache("tp1_emb_va_efficientnet_b0")
+        _m = retirer_tete(tp.charger_modele("efficientnet_b0"))
+        _e160 = {"tr": tp.extraire_embeddings(_m, tp.DatasetImages(img_tr, y_tr, tp.transformation(160))),
+                 "va": tp.extraire_embeddings(_m, tp.DatasetImages(img_va, y_va, tp.transformation(160)))}
+        _retenu, _ = tp.predire(modele_ft, tp.DatasetImages(img_va, y_va, tp.transformation(160), pre_redim=184))
+        _images = np.array([5, 10, 20, 30])
+        _courbe = np.zeros((2, len(_images), 3))  # résolution, images, tirage
+        for _r, _e in enumerate((_e160, _e224)):
+            for _k, _n in enumerate(_images):
+                for _g in range(3):
+                    _rng = np.random.default_rng(_g)
+                    _ix = np.concatenate([_rng.permutation(np.flatnonzero(_ytr == _c))[:_n] for _c in np.unique(_ytr)])
+                    _courbe[_r, _k, _g] = np.mean(_rl().fit(_e["tr"][_ix], _ytr[_ix]).predict(_e["va"]) == _yva)
+        tp.sauver_cache("tp1_pistes_t7", retenu=_retenu == _yva, images=_images, courbe=_courbe,
+                        j160=_rl().fit(_e160["tr"], _ytr).predict(_e160["va"]) == _yva,
+                        j224=_rl().fit(_e224["tr"], _ytr).predict(_e224["va"]) == _yva)
+        _cache = tp.charger_cache("tp1_pistes_t7")
+    _tirages = np.random.default_rng(0).integers(0, len(_yva), (n_tirages_fe, len(_yva)))  # tirages de l'étape 4
+    _methodes = ("retenu", "j160", "j224")
+    pistes_t7 = {"n": len(_yva), "ic": {_k: intervalle(_cache[_k].astype(float), _tirages) for _k in _methodes},
+                 "ecart": intervalle(_cache["j224"].astype(float) - _cache["j160"].astype(float), _tirages),
+                 "pont": intervalle(_cache["j160"].astype(float) - _cache["retenu"].astype(float), _tirages),
+                 "gagnees": int((_cache["j224"] & ~_cache["j160"]).sum()),
+                 "perdues": int((~_cache["j224"] & _cache["j160"]).sum()),
+                 "images": _cache["images"], "courbe": _cache["courbe"]}
+    return (pistes_t7,)
+
+
+@app.cell(hide_code=True)
+def _(mo, paires_t7, plt, test_t7):
+    # Je trace les paires confondues au moins 3 fois, avec leurs deux sens.
+    _p = [_q for _q in paires_t7["toutes"] if _q[2] + _q[3] >= 3]
+    _fig, _ax = plt.subplots(figsize=(7.5, 0.42 * max(len(_p), 1) + 1.4))
+    _y = range(len(_p))
+    _ax.barh(_y, [_q[2] for _q in _p], height=0.6, color="#2a78d6", edgecolor="white",
+             label="première race prise pour la seconde")
+    _ax.barh(_y, [_q[3] for _q in _p], left=[_q[2] for _q in _p], height=0.6, color="#eb6834", edgecolor="white",
+             label="seconde race prise pour la première")
+    _ax.set_yticks(list(_y), [f"{_q[0]} / {_q[1]}" for _q in _p], fontsize=8)
+    _ax.invert_yaxis()
+    _ax.set_xlabel("erreurs sur le test")
+    _ax.set_title("Paires de races confondues au moins 3 fois sur le test, dans les deux sens", fontsize=10)
+    _ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, frameon=False)  # sous le graphique
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(f"""
+    Je compte chaque paire dans les deux sens à partir de la matrice de confusion du test. Chaque barre additionne
+    les images de la première race prédites comme la seconde et l'inverse. Une paire repose sur
+    {2 * test_t7["n"] // test_t7["n_classes"]} images de test au plus, et les paires de même total sont à égalité.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo, np, pistes_t7, plt):
+    # Je compare sur la validation la résolution et le nombre d'images par race.
+    _noms = {"retenu": "modèle retenu, 160 px", "j160": "méthode de l'étape 4, 160 px",
+             "j224": "méthode de l'étape 4, 224 px"}
+    _couleurs = {"retenu": "#52514e", "j160": "#eb6834", "j224": "#2a78d6"}
+    _fig, (_g, _d) = plt.subplots(1, 2, figsize=(7.5, 3.4))
+    for _k, _c in enumerate(_noms):
+        _m, _bas, _haut = (100 * _v for _v in pistes_t7["ic"][_c])
+        _g.errorbar(_m, _k, xerr=[[_m - _bas], [_haut - _m]], fmt="o", capsize=4, color=_couleurs[_c])
+    _g.set_yticks(range(3), list(_noms.values()), fontsize=8)
+    _g.invert_yaxis()
+    _g.set_xlabel("bonnes réponses en validation (%)\nintervalle à 95 %")
+    _g.set_title("résolution", fontsize=9)
+    for _r, (_cle, _nom) in enumerate((("j160", "160 px"), ("j224", "224 px"))):
+        _c = 100 * pistes_t7["courbe"][_r]
+        _d.plot(pistes_t7["images"], _c.mean(axis=1), marker="o", color=_couleurs[_cle], label=_nom)
+        _d.fill_between(pistes_t7["images"][:-1], _c.min(axis=1)[:-1], _c.max(axis=1)[:-1], color=_couleurs[_cle],
+                        alpha=0.15)  # sans le dernier point
+    _d.set_xticks(pistes_t7["images"])
+    _d.set_xlabel("images d'entraînement par race")
+    _d.set_ylabel("bonnes réponses (%)")
+    _d.set_title("données, méthode de l'étape 4", fontsize=9)
+    _d.legend(fontsize=8, loc="lower right")
+    for _a in (_g, _d):
+        _a.tick_params(labelsize=8)
+        _a.xaxis.label.set_size(9)
+        _a.yaxis.label.set_size(9)
+    _fig.suptitle("Deux pistes mesurées sur la validation", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(f"""
+    Toutes ces mesures utilisent les {pistes_t7["n"]} images de validation, jamais le test. À gauche, chaque point est
+    le taux d'une méthode et son intervalle à 95 %. À droite, j'entraîne la méthode de l'étape 4 sur 5 à 30 images par
+    race, avec trois tirages des images, et la bande montre leur écart. À 30 images, les trois tirages utilisent toutes
+    les images d'entraînement, si bien que le dernier point n'a pas d'écart.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(ic_fe, mo, paires_t7, pistes_t7, test_t7):
+    # J'insère dans ma réponse les chiffres calculés plus haut.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _m, _b = test_t7["modele"], test_t7["baseline"]
+    _princ = paires_t7["principales"]
+    _liste = ", ".join(f"{a} et {b}" for a, b, _, _ in _princ)
+    _dans = sum(ab + ba for _, _, ab, ba in _princ)
+    _haut = paires_t7["toutes"][0]
+    _courbe = 100 * pistes_t7["courbe"].mean(axis=2)  # résolution, images
+    _gain = _courbe[:, -1] - _courbe[:, -2]  # de 20 à 30 images
+    _ic = pistes_t7["ic"]
+    mo.md(f"""
+    **Votre réponse :**
+
+    Oui, ces confusions sont compréhensibles pour un humain. Mesuré une seule fois sur les {test_t7["n"]} images du
+    test, le modèle retenu atteint {_pc(test_t7["taux"])} %, avec un intervalle à 95 % de {_pc(test_t7["ic"][0])} à
+    {_pc(test_t7["ic"][1])} %, et se trompe {_m["erreurs"]} fois, mais ne confond un chat et un chien que dans
+    {_pc(_m["entre_especes"] / max(_m["erreurs"], 1))} % de ses erreurs, quand une mauvaise réponse tirée au hasard
+    parmi les autres races passerait d'une espèce à l'autre dans {_pc(_m["hasard"], 0)} % des cas. Les paires
+    confondues au moins 4 fois, {_liste}, rassemblent {_dans} de ses erreurs (deuxième graphique de cette étape) et
+    réunissent des races proches par la silhouette, la tête ou le pelage, comme le montrent les images de ces paires.
+    Ces comptes restent petits, puisque la paire la plus confondue ne compte que {_haut[2] + _haut[3]} erreurs sur
+    {2 * test_t7["n"] // test_t7["n_classes"]} images de test, si bien qu'elle signale une difficulté sans établir un
+    classement. La baseline, au contraire, mêle les espèces dans {_pc(_b["entre_especes"] / max(_b["erreurs"], 1))} %
+    de ses erreurs, et ses {_b["erreurs"]} erreurs se répartissent sur {test_t7["cases"]["baseline"][0]} cases de la
+    matrice, dont la plus fournie n'en compte que {test_t7["cases"]["baseline"][1]}, trop peu pour faire ressortir
+    une paire.
+
+    La piste la plus nette est la résolution. Sur les {pistes_t7["n"]} images de validation, la méthode de l'étape 4
+    passe de {_pc(_ic["j160"][0])} % à 160 pixels à {_pc(_ic["j224"][0])} % à 224 pixels, en gagnant
+    {pistes_t7["gagnees"]} images et en n'en perdant que {pistes_t7["perdues"]}, soit un écart de
+    {_pc(pistes_t7["ecart"][0])} points avec un intervalle à 95 % de {_pc(pistes_t7["ecart"][1])} à
+    {_pc(pistes_t7["ecart"][2])} (troisième graphique de cette étape). À 160 pixels, le modèle retenu et cette méthode
+    ne se distinguent pas de façon mesurable, l'écart en faveur de la méthode allant de {_pc(pistes_t7["pont"][1])} à
+    {_pc(pistes_t7["pont"][2])} points, ce qui laisse attendre un gain du même ordre pour lui, sans que je l'aie
+    mesuré. Je testerais donc d'abord le modèle retenu à 224 pixels, sur la validation.
+
+    Les deux autres pistes sont moins nettes. Ajouter des images du même genre ne serait pas le premier levier, car
+    passer de 20 à 30 images par race ne fait gagner que {_n(_gain[1])} point à 224 pixels et {_n(_gain[0])} à 160,
+    soit quelques images de validation, dans l'incertitude de la mesure. Des images choisies pour montrer ce qui
+    distingue les races confondues pourraient aider davantage, ce que je n'ai pas mesuré. Côté modèle, dégeler des
+    étages n'a rien apporté de mesurable, et efficientnet_b0 était en tête des trois réseaux de l'étape 4 à
+    224 pixels, avec {_pc(ic_fe["efficientnet_b0"][0])} % contre {_pc(ic_fe["resnet18"][0])} % pour resnet18 et
+    {_pc(ic_fe["deit_tiny"][0])} % pour deit_tiny, sans que je puisse le séparer de resnet18. Un réseau pré-entraîné
+    plus grand reste une piste, que je n'ai pas mesurée.
     """)
     return
 
