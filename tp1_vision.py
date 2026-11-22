@@ -3009,14 +3009,649 @@ def _(Image, classes, mo, modele_ft, ok_todo7, plt, televersement, tp):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(tp):
+    def probas_appli(modele, images):
+        """Je renvoie les probabilités des races pour une liste d'images PIL ou de chemins, préparées comme le fait
+        l'application, converties en RGB puis passées dans tp.transformation(160), sans la réduction préalable du test."""
+        return tp.predire(modele, tp.DatasetImages(images, [0] * len(images), tp.transformation(160)))[1]
+
+    return (probas_appli,)
+
+
+@app.cell(hide_code=True)
+def _(Image):
+    def rouvrir(image, **options):
+        """J'enregistre l'image en mémoire avec les options données, puis je la rouvre comme l'application ouvre un
+        fichier déposé, et je renvoie l'image rouverte."""
+        import io
+
+        tampon = io.BytesIO()
+        image.save(tampon, **options)
+        return Image.open(io.BytesIO(tampon.getvalue()))
+
+    return (rouvrir,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def erreur_calibration(probas, y, n_cases=10):
+        """Je renvoie l'erreur de calibration attendue sur n_cases tranches égales de la première probabilité et, pour
+        chaque tranche non vide, son effectif, sa confiance moyenne et sa part de bonnes réponses."""
+        confiance, juste = probas.max(1), probas.argmax(1) == np.asarray(y)
+        case = np.minimum((confiance * n_cases).astype(int), n_cases - 1)
+        pleines = [k for k in range(n_cases) if (case == k).any()]  # tranches vides ignorées
+        effectifs = np.array([(case == k).sum() for k in pleines])
+        moyennes = np.array([confiance[case == k].mean() for k in pleines])
+        justesse = np.array([juste[case == k].mean() for k in pleines])
+        return {"erreur": float((effectifs * np.abs(justesse - moyennes)).sum() / len(juste)), "cases": np.array(pleines),
+                "effectifs": effectifs, "confiance": moyennes, "justesse": justesse}
+
+    return (erreur_calibration,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def recalibrer(probas, t):
+        """J'applique la température t aux probabilités, p puissance 1/t renormalisé sur les races, ce qui revient à
+        diviser les scores du modèle par t."""
+        q = probas ** (1 / t)
+        return q / q.sum(1, keepdims=True)
+
+    return (recalibrer,)
+
+
+@app.cell(hide_code=True)
+def _(np, recalibrer):
+    def ajuster_temperature(probas, y):
+        """Je cherche, entre 0,30 et 2,00 par pas de 0,01, la température qui minimise la moyenne de moins le
+        logarithme de la probabilité donnée à la vraie race."""
+        y = np.asarray(y)
+        grille = np.round(np.arange(0.3, 2.001, 0.01), 2)
+        pertes = [-np.log(recalibrer(probas, t)[np.arange(len(y)), y]).mean() for t in grille]
+        return float(grille[int(np.argmin(pertes))])
+
+    return (ajuster_temperature,)
+
+
+@app.cell(hide_code=True)
+def _(Image):
+    def rapetisser(image, facteur, fond):
+        """Je réduis la photo du facteur donné, je la colle au centre du fond étiré à la taille de la photo, et je
+        renvoie l'image obtenue."""
+        w, h = image.size
+        toile = fond.convert("RGB").resize((w, h), Image.BILINEAR)
+        petite = image.resize((max(1, round(w * facteur)), max(1, round(h * facteur))), Image.BILINEAR)
+        toile.paste(petite, ((w - petite.size[0]) // 2, (h - petite.size[1]) // 2))
+        return toile
+
+    return (rapetisser,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def recadrer_coin(image, part, coin):
+        """Je garde le carré de côté part fois le petit côté, pris dans l'un des quatre coins de la photo (0 en haut à
+        gauche, 1 en haut à droite, 2 en bas à gauche, 3 en bas à droite)."""
+        w, h = image.size
+        c = int(part * min(w, h))
+        x, y = [(0, 0), (w - c, 0), (0, h - c), (w - c, h - c)][coin]
+        return image.crop((x, y, x + c, y + c))
+
+    return (recadrer_coin,)
+
+
+@app.cell(hide_code=True)
+def _(Image, tp):
+    def cote_a_cote(a, b=None):
+        """Je place les carrés centraux de deux photos, ramenés à 192 pixels, côte à côte sur une toile de 384 pixels
+        à la couleur moyenne d'ImageNet, et je renvoie la toile. Sans seconde photo, je laisse le carré de droite vide."""
+        def carre(image):
+            w, h = image.size
+            c = min(w, h)
+            x, y = (w - c) // 2, (h - c) // 2
+            return image.convert("RGB").crop((x, y, x + c, y + c)).resize((192, 192), Image.BILINEAR)
+
+        toile = Image.new("RGB", (384, 384), tuple(round(255 * v) for v in tp.MOYENNE))
+        toile.paste(carre(a), (0, 96))
+        if b is not None:
+            toile.paste(carre(b), (192, 96))
+        return toile
+
+    return (cote_a_cote,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    Path,
+    ajuster_temperature,
+    bouton_test,
+    classes,
+    cote_a_cote,
+    erreur_calibration,
+    img_va,
+    intervalle,
+    mo,
+    modele_ft,
+    n_tirages_fe,
+    np,
+    probas_appli,
+    recalibrer,
+    skdata,
+    time,
+    tp,
+    y_va,
+):
+    # Je mesure ce que l'application renvoie pour des images fixes, à côté des photos de validation.
+    import sklearn.datasets as _skds
+
+    tp.bloquer_si(not tp.lance(bouton_test), mo, "Évaluez d'abord la configuration retenue sur le test, à l'étape 7.")
+    _debut = time.perf_counter()
+    _y = np.asarray(y_va)
+    _ic = lambda v: intervalle(v, np.random.default_rng(0).integers(0, len(v), (n_tirages_fe, len(v))))
+    _ent = lambda q: -(q * np.log(np.clip(q, 1e-12, 1))).sum(1)
+    _noms_chats = {"Abyssinian", "Bengal", "Birman", "Bombay", "British Shorthair", "Egyptian Mau", "Maine Coon",
+                   "Persian", "Ragdoll", "Russian Blue", "Siamese", "Sphynx"}
+    _chats = np.array([_c in _noms_chats for _c in classes])
+    _chats = _chats if _chats.any() else np.arange(len(classes)) < len(classes) // 3  # données synthétiques
+    _brutes = tp.DatasetImages(img_va, y_va, None)
+    _va = [_brutes.image_brute(_i) for _i in range(len(_y))]
+    _p = probas_appli(modele_ft, _va)
+    _, _p_test = tp.predire(modele_ft, tp.DatasetImages(img_va, y_va, tp.transformation(160), pre_redim=184))
+    _premiere, _juste, _juste_test = _p.max(1), _p.argmax(1) == _y, _p_test.argmax(1) == _y
+    _seuil = float(np.percentile(_premiere, 5))
+    _garde = _premiere >= _seuil
+
+    def _groupe(probas, juste=None):
+        _g = probas.max(1) >= _seuil
+        _r = {"premiere": probas.max(1), "n": len(probas), "gardees": _ic(_g), "n_gardees": int(_g.sum())}
+        if juste is not None:
+            _r["juste_gardees"] = _ic(juste[_g]) if _g.any() else (float("nan"),) * 3
+            _r["juste_rejetees"] = _ic(juste[~_g]) if (~_g).any() else (float("nan"),) * 3
+        return _r
+
+    _fichiers = ["astronaut", "brick", "camera", "coffee", "coins", "grass", "gravel", "hubble_deep_field", "ihc",
+                 "moon", "retina", "rocket", "motorcycle_left", "clock_motion", "page", "text", "cell",
+                 "microaneurysms", "horse", "logo", "color", "phantom", "chessboard_RGB"]
+    _dossier = Path(skdata.data_dir)
+    _hors = {_n: Image.open(next(_dossier.glob(_n + ".*"))).convert("RGB") for _n in _fichiers}
+    _hors.update({Path(_f).stem: Image.open(_f).convert("RGB") for _f in _skds.load_sample_images().filenames})
+    _p_hors = probas_appli(modele_ft, list(_hors.values()))
+    _part_chats = _p_hors[:, _chats].sum(1)
+
+    _perm = np.random.default_rng(0).permutation(len(_y))
+    _paires = [(_a, _b) for _a, _b in zip(_perm[0::2], _perm[1::2]) if _y[_a] != _y[_b]]
+    _gauche, _droite = _y[[_a for _a, _ in _paires]], _y[[_b for _, _b in _paires]]
+    _p_duo = probas_appli(modele_ft, [cote_a_cote(_va[_a], _va[_b]) for _a, _b in _paires])
+    _p_seul = probas_appli(modele_ft, [cote_a_cote(_va[_a]) for _a, _ in _paires])
+    _r_duo, _g_duo = _p_duo.argmax(1), _p_duo.max(1) >= _seuil
+    _aucun = (_r_duo != _gauche) & (_r_duo != _droite)
+
+    _tirages = np.random.default_rng(0).integers(0, len(_y), (n_tirages_fe, len(_y)))
+    _gains = [_juste[_t][_garde[_t]].mean() - _juste[_t].mean() for _t in _tirages]  # apparié, mêmes tirages
+    _avant = erreur_calibration(_p, _y)
+    _boot = [erreur_calibration(_p[_t], _y[_t])["erreur"] for _t in _tirages]
+    _moitie = np.random.default_rng(0).permutation(len(_y)) < len(_y) // 2
+    _p_cal, _temperatures = np.empty_like(_p), []
+    for _m in (_moitie, ~_moitie):
+        _t = ajuster_temperature(_p[~_m], _y[~_m])
+        _temperatures.append(_t)
+        _p_cal[_m] = recalibrer(_p[_m], _t)
+    _rng = np.random.default_rng(0)
+    _conf, _pred = _p_cal.max(1), _p_cal.argmax(1)
+    _bruit = [erreur_calibration(_p_cal, np.where(_rng.random(len(_y)) < _conf, _pred, (_pred + 1) % len(classes)))["erreur"]
+              for _ in range(1000)]  # modèle parfaitement calibré
+
+    _top = np.sort(_p, 1)[:, ::-1][:, :3]
+    _fichiers_va = [_c for _c in img_va if not isinstance(_c, Image.Image)]
+    appli_s9 = {
+        "seuil": _seuil, "n_classes": len(classes),
+        "validation": {"premiere": _premiere, "juste": _juste, "n": len(_y), "taux": _ic(_juste),
+                       "taux_test": float(_juste_test.mean()), "changees": int((_p.argmax(1) != _p_test.argmax(1)).sum()),
+                       "appli_seule": int((_juste & ~_juste_test).sum()), "test_seul": int((_juste_test & ~_juste).sum()),
+                       "mediane_juste": float(np.median(_premiere[_juste])),
+                       "mediane_erreur": float(np.median(_premiere[~_juste])),
+                       "entropie": float(np.median(_ent(_p))),
+                       "espece": float(np.median(np.maximum(_p[:, _chats].sum(1), 1 - _p[:, _chats].sum(1)))),
+                       "somme_trois": float(np.round(100 * _top).sum(1).mean() / 100), "zero_affiche": int((np.round(100 * _top) == 0).any(1).sum()),
+                       "rejetees": int((~_garde).sum()), "rejetees_justes": int((~_garde & _juste).sum()),
+                       "rejetees_erreurs": int((~_garde & ~_juste).sum()), "erreurs": int((~_juste).sum()),
+                       "gain_seuil": (float(_juste[_garde].mean() - _juste.mean()), float(np.percentile(_gains, 2.5)),
+                                      float(np.percentile(_gains, 97.5))),
+                       **{_k: _v for _k, _v in _groupe(_p, _juste).items() if _k != "premiere"}},
+        "hors": {"noms": list(_hors), "images": list(_hors.values()), "premiere": _p_hors.max(1),
+                 "races": [classes[_k] for _k in _p_hors.argmax(1)], "entropie": _ent(_p_hors),
+                 "uniforme": float(np.log(len(classes))), "chats": _part_chats,
+                 "borne": float(1 - 0.025 ** (1 / len(_hors))), **_groupe(_p_hors)},
+        "paires": {**_groupe(_p_duo), "gauche": float((_r_duo == _gauche).mean()), "droite": float((_r_duo == _droite).mean()),
+                   "aucun": float(_aucun.mean()), "aucun_gardees": int((_aucun & _g_duo).sum()),
+                   "ecart_seul": _ic(_g_duo.astype(float) - (_p_seul.max(1) >= _seuil)),
+                   "melange": float((_chats[_gauche] != _chats[_droite]).mean())},
+        "seul": {**_groupe(_p_seul, _p_seul.argmax(1) == _gauche), "trouve": float((_p_seul.argmax(1) == _gauche).mean())},
+        "calibration": {"avant": _avant, "ic": (_avant["erreur"], float(np.percentile(_boot, 2.5)), float(np.percentile(_boot, 97.5))),
+                        "apres": erreur_calibration(_p_cal, _y), "temperatures": _temperatures,
+                        "bruit": (float(np.median(_bruit)), float(np.percentile(_bruit, 95))),
+                        "confiance_moyenne": float(_premiere.mean())},
+        "orientation": (sum(Image.open(_c).getexif().get(0x0112, 1) != 1 for _c in _fichiers_va), len(_fichiers_va)),
+        "heic": ".heic" in Image.registered_extensions(),
+        "duree": time.perf_counter() - _debut,
+    }
+    return (appli_s9,)
+
+
+@app.cell(hide_code=True)
+def _(
+    LogisticRegression,
+    StandardScaler,
+    bouton_test,
+    classes,
+    img_tr,
+    img_va,
+    intervalle,
+    make_pipeline,
+    mo,
+    modele_ft,
+    n_tirages_fe,
+    np,
+    time,
+    tp,
+    y_tr,
+    y_va,
+):
+    # Je mesure, race par race, ce que laisse passer le seuil quand la race est absente de l'entraînement.
+    import copy as _copy
+
+    tp.bloquer_si(not tp.lance(bouton_test), mo, "Évaluez d'abord la configuration retenue sur le test, à l'étape 7.")
+    _debut = time.perf_counter()
+    _corps = retirer_tete(_copy.deepcopy(modele_ft))  # modele_ft intact
+    _f_tr = tp.extraire_embeddings(_corps, tp.DatasetImages(img_tr, y_tr, tp.transformation(160), pre_redim=184))
+    _f_va = tp.extraire_embeddings(_corps, tp.DatasetImages(img_va, y_va, tp.transformation(160)))
+    _ytr, _yva = np.asarray(y_tr), np.asarray(y_va)
+    _gardees = []
+    for _b in range(len(classes)):
+        _clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.5))
+        _clf.fit(_f_tr[_ytr != _b], _ytr[_ytr != _b])
+        _seuil = np.percentile(_clf.predict_proba(_f_va[_yva != _b]).max(1), 5)  # son propre seuil
+        _gardees.append(float((_clf.predict_proba(_f_va[_yva == _b]).max(1) >= _seuil).mean()))
+    _gardees = np.array(_gardees)
+    _tirages = np.random.default_rng(0).integers(0, len(_gardees), (n_tirages_fe, len(_gardees)))  # tirages sur les races
+    absente_s9 = {"gardees": _gardees, "moyenne": intervalle(_gardees, _tirages), "min": float(_gardees.min()),
+                  "max": float(_gardees.max()), "moitie": int((_gardees >= 0.5).sum()), "n": len(_gardees),
+                  "duree": time.perf_counter() - _debut}
+    return (absente_s9,)
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    Path,
+    appli_s9,
+    img_va,
+    intervalle,
+    modele_ft,
+    n_tirages_fe,
+    np,
+    probas_appli,
+    rapetisser,
+    recadrer_coin,
+    rouvrir,
+    time,
+    tp,
+    y_va,
+):
+    # Je mesure le coût de chaque écart de service, sur les mêmes photos de validation inchangées.
+    from PIL import ImageEnhance as _ImageEnhance
+    from PIL import ImageFilter as _ImageFilter
+
+    _debut = time.perf_counter()
+    _y = np.asarray(y_va)
+    _brutes = tp.DatasetImages(img_va, y_va, None)
+    _va = [_brutes.image_brute(_i) for _i in range(len(_y))]
+    _juste, _seuil = appli_s9["validation"]["juste"], appli_s9["seuil"]
+    _tirages = np.random.default_rng(0).integers(0, len(_y), (n_tirages_fe, len(_y)))
+    _masques = []
+    for _c in img_va:
+        _fichier = None if isinstance(_c, Image.Image) else tp.DONNEES / "oxford-iiit-pet/annotations/trimaps" / f"{Path(_c).stem}.png"
+        _masques.append(np.asarray(Image.open(_fichier)) if _fichier is not None and _fichier.exists() else None)
+    _fonds = []
+    for _im, _m in zip(_va, _masques):
+        if _m is None:
+            continue
+        _w, _h = _im.size
+        _c = int(0.4 * min(_w, _h))
+        for _x, _z in [(0, 0), (_w - _c, 0), (0, _h - _c), (_w - _c, _h - _c)]:
+            if (_m[_z:_z + _c, _x:_x + _c] == 2).mean() >= 0.99:  # coin sans animal
+                _fonds.append(_im.crop((_x, _z, _x + _c, _z + _c)))
+                break
+    _gris = Image.new("RGB", (8, 8), tuple(round(255 * _v) for _v in tp.MOYENNE))
+    _n_fonds = len(_fonds)
+    _fonds = _fonds or [_gris]  # mode test sans masques
+    _tire = np.random.default_rng(1).integers(0, len(_fonds), len(_va))
+    _coins = np.random.default_rng(0).integers(0, 4, len(_va))
+
+    def _basse(im, cote):
+        _k = cote / min(im.size)
+        _petite = im.resize((max(1, round(im.size[0] * _k)), max(1, round(im.size[1] * _k))), Image.BILINEAR)
+        return _petite.resize(im.size, Image.BILINEAR)
+
+    def _seize(im):
+        return rouvrir(Image.fromarray(np.asarray(im.convert("L")).astype(np.uint16) * 257), format="PNG")
+
+    _changements = {
+        "quart de tour": ("orientation et couleur", lambda im, i: im.rotate(90, expand=True)),
+        "trois quarts de tour": ("orientation et couleur", lambda im, i: im.rotate(270, expand=True)),
+        "miroir": ("orientation et couleur", lambda im, i: im.transpose(Image.FLIP_LEFT_RIGHT)),
+        "noir et blanc": ("orientation et couleur", lambda im, i: im.convert("L")),
+        "PNG 16 bits en niveaux de gris": ("fichier", lambda im, i: _seize(im)),
+        "JPEG qualité 10": ("fichier", lambda im, i: rouvrir(im, format="JPEG", quality=10)),
+        "JPEG qualité 30": ("fichier", lambda im, i: rouvrir(im, format="JPEG", quality=30)),
+        "flou léger": ("netteté", lambda im, i: im.filter(_ImageFilter.GaussianBlur(2))),
+        "flou fort": ("netteté", lambda im, i: im.filter(_ImageFilter.GaussianBlur(4))),
+        "64 pixels": ("netteté", lambda im, i: _basse(im, 64)),
+        "32 pixels": ("netteté", lambda im, i: _basse(im, 32)),
+        "animal à moitié de sa taille": ("cadrage", lambda im, i: rapetisser(im, 1 / 2, _fonds[_tire[i]])),
+        "animal au tiers de sa taille": ("cadrage", lambda im, i: rapetisser(im, 1 / 3, _fonds[_tire[i]])),
+        "91 pixels, témoin de la moitié": ("cadrage", lambda im, i: _basse(im, 91)),
+        "61 pixels, témoin du tiers": ("cadrage", lambda im, i: _basse(im, 61)),
+        "coin de 60 %": ("cadrage", lambda im, i: recadrer_coin(im, 0.6, _coins[i])),
+        "coin de 80 %": ("cadrage", lambda im, i: recadrer_coin(im, 0.8, _coins[i])),
+        "assombrie": ("lumière", lambda im, i: _ImageEnhance.Brightness(im).enhance(0.4)),
+        "éclaircie": ("lumière", lambda im, i: _ImageEnhance.Brightness(im).enhance(1.6)),
+    }
+    _ic = lambda v: (intervalle(v, np.random.default_rng(0).integers(0, len(v), (n_tirages_fe, len(v)))) if len(v)
+                     else (float("nan"),) * 3)
+    _resultats = {}
+    for _nom, (_famille, _f) in _changements.items():
+        _q = probas_appli(modele_ft, [_f(_im, _i) for _i, _im in enumerate(_va)])
+        _ok, _g = _q.argmax(1) == _y, _q.max(1) >= _seuil
+        _resultats[_nom] = {"famille": _famille, "temoin": "témoin" in _nom, "taux": _ic(_ok),
+                            "ecart": intervalle(_ok.astype(float) - _juste, _tirages), "premiere": _q.max(1),
+                            "gardees": _ic(_g), "juste_gardees": _ic(_ok[_g]), "juste_rejetees": _ic(_ok[~_g])}
+    for _part in (0.6, 0.8):  # part de l'animal gardée
+        _moins, _avec = 0, 0
+        for _m, _k in zip(_masques, _coins):
+            if _m is None:
+                continue
+            _h, _w = _m.shape
+            _c = int(_part * min(_w, _h))
+            _x, _z = [(0, 0), (_w - _c, 0), (0, _h - _c), (_w - _c, _h - _c)][_k]
+            _animal = _m != 2
+            _moins += int(_animal[_z:_z + _c, _x:_x + _c].sum() < 0.5 * _animal.sum())
+            _avec += 1
+        _resultats[f"coin de {round(100 * _part)} %"]["moins_moitie"] = (_moins, _avec)
+    service_s9 = {"changements": _resultats, "n": len(_y), "n_fonds": _n_fonds, "duree": time.perf_counter() - _debut}
+    return (service_s9,)
+
+
+@app.cell(hide_code=True)
+def _(absente_s9, appli_s9, couleurs_fe, mo, np, plt, service_s9):
+    # Je montre la première probabilité de chaque groupe d'images, à côté du seuil réglé en validation.
+    _tiers = service_s9["changements"]["animal au tiers de sa taille"]
+    _v = appli_s9["validation"]
+    _lignes = [(_v["premiere"][_v["juste"]], "validation, réponses justes"),
+               (_v["premiere"][~_v["juste"]], "validation, erreurs"),
+               (appli_s9["hors"]["premiere"], "images sans chat ni chien"),
+               (appli_s9["paires"]["premiere"], "deux animaux côte à côte"),
+               (appli_s9["seul"]["premiere"], "un animal, même mise en page"),
+               (_tiers["premiere"], "animal au tiers de sa taille")]
+    _seuil = 100 * appli_s9["seuil"]
+    _rng = np.random.default_rng(0)
+    _fig, _a = plt.subplots(figsize=(8, 3.8))
+    for _k, (_valeurs, _nom) in enumerate(_lignes):
+        _a.scatter(100 * _valeurs, _k + _rng.uniform(-0.18, 0.18, len(_valeurs)), s=9, alpha=0.5,
+                   color=couleurs_fe["efficientnet_b0"] if _k < 2 else couleurs_fe["resnet18"], lw=0)
+        _gardes = int((_valeurs >= appli_s9["seuil"]).sum())
+        _a.text(101, _k, f"{_gardes} sur {len(_valeurs)} gardées", va="center", fontsize=8)
+    _a.axvline(_seuil, ls="--", color="#52514e", lw=1, label=f"seuil de {_seuil:.1f} %".replace(".", ","))
+    _a.set_yticks(range(len(_lignes)), [_n for _, _n in _lignes], fontsize=8)
+    _a.invert_yaxis()
+    _a.set_xlim(0, 100)
+    _a.set_xlabel("probabilité de la première race (%)", fontsize=9)
+    _a.tick_params(labelsize=8)
+    _a.legend(fontsize=8, loc="lower left", bbox_to_anchor=(0, 1), frameon=False)
+    _a.set_title("Probabilité de la première race, et ce que garde un seuil réglé en validation", fontsize=10, pad=22)
+    _fig.tight_layout()
+    _pc = lambda v: f"{100 * v:.0f}"
+    mo.vstack([_fig, mo.md(f"""
+    Chaque point est une image passée par le chemin de l'application. Le seuil est le 5e centile de la première
+    probabilité sur les {_v["n"]} photos de validation, et une image sous le seuil serait refusée. Les images sans chat
+    ni chien sont les {appli_s9["hors"]["n"]} photos et dessins fournis avec scikit-image et scikit-learn. Les deux
+    animaux côte à côte sont {appli_s9["paires"]["n"]} paires de photos de validation de races différentes, et le témoin
+    met l'animal de gauche seul dans la même mise en page. L'animal au tiers est réduit au tiers de sa taille sur un
+    fond réel pris dans un coin sans animal d'une photo de validation.
+
+    Une race absente de l'entraînement ne peut pas figurer sur cet axe, car je la mesure avec un autre classifieur. Pour
+    chacune des {absente_s9["n"]} races, j'entraîne la régression logistique de l'étape 4 sur les vecteurs du réseau
+    retenu sans cette race, avec son propre seuil au 5e centile des autres races en validation. Les photos de la race
+    retirée passent ce seuil dans {_pc(absente_s9["moyenne"][0])} % ({_pc(absente_s9["moyenne"][1])} à {_pc(absente_s9["moyenne"][2])} %) des cas en moyenne, de {_pc(absente_s9["min"])} à
+    {_pc(absente_s9["max"])} % selon la race.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(appli_s9, classes, mo, modele_ft, tp):
+    # Je montre six images sans chat ni chien, avec la carte Grad-CAM de la race que le modèle leur donne.
+    _choix = {"astronaut": "astronaute", "coins": "pièces de monnaie", "coffee": "tasse de café", "rocket": "fusée",
+              "horse": "silhouette de cheval", "phantom": "fantôme d'imagerie"}
+    _h = appli_s9["hors"]
+    _dev = tp.appareil()
+    _imgs, _titres = [], []
+    for _nom, _fr in _choix.items():
+        _k = _h["noms"].index(_nom)
+        _x = tp.transformation(160)(_h["images"][_k])[None].to(_dev)
+        _imgs.append(tp.superposer(tp.denormaliser(_x[0]), grad_cam(modele_ft, modele_ft.features[-1], _x)))
+        _titres.append(f"{_fr}\n{_h['races'][_k]}, {100 * _h['premiere'][_k]:.1f} %".replace(".", ","))
+    mo.vstack([mo.md("Six des images sans chat ni chien, telles que le modèle les voit, avec la carte Grad-CAM de la "
+                     "race qu'il leur donne en premier et sa probabilité."),
+               tp.grille(_imgs, _titres, n_col=3, taille=2.4)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(appli_s9, couleurs_fe, mo, plt):
+    # Je compare la confiance affichée à la part de bonnes réponses, avant et après la température.
+    _c = appli_s9["calibration"]
+    _n = lambda v, d=3: f"{v:.{d}f}".replace(".", ",")
+    _fig, _a = plt.subplots(figsize=(5.8, 4.4))
+    _a.plot([0, 100], [0, 100], ls="--", color="#52514e", lw=1, label="calibration parfaite")
+    for _cle, _nom, _couleur in (("avant", "probabilités du modèle", couleurs_fe["efficientnet_b0"]),
+                                 ("apres", "après la température", couleurs_fe["resnet18"])):
+        _b = _c[_cle]
+        _a.plot(100 * _b["confiance"], 100 * _b["justesse"], color=_couleur, lw=1)
+        _a.scatter(100 * _b["confiance"], 100 * _b["justesse"], s=8 + 2 * _b["effectifs"], color=_couleur, alpha=0.7,
+                   label=f"{_nom}, erreur {_n(_b['erreur'])}")
+    for _x, _y, _k in zip(_c["avant"]["confiance"], _c["avant"]["justesse"], _c["avant"]["effectifs"]):
+        _a.annotate(str(_k), (100 * _x, 100 * _y), xytext=(0, (8 + 2 * _k) ** 0.5 / 2 + 2), textcoords="offset points",
+                    ha="center", va="bottom", zorder=5, fontsize=7, color="#52514e")  # au-dessus de chaque point
+    _a.set_xlim(0, 104)
+    _a.set_ylim(-4, 108)
+    _a.set_xlabel("confiance moyenne de la tranche (%)", fontsize=9)
+    _a.set_ylabel("bonnes réponses de la tranche (%)", fontsize=9)
+    _a.tick_params(labelsize=8)
+    _a.legend(fontsize=8, loc="upper left")
+    _a.set_title("Calibration sur la validation, avant et après la température", fontsize=10)
+    _fig.tight_layout()
+    _t1, _t2 = (_n(_t, 2) for _t in _c["temperatures"])
+    mo.vstack([_fig, mo.md(f"""
+    Je range les {appli_s9["validation"]["n"]} photos de validation en 10 tranches de la première probabilité. Pour
+    chaque tranche, la confiance moyenne fait face à la part de bonnes réponses, et l'effectif est écrit au-dessus
+    des points du modèle. L'erreur de calibration est l'écart moyen entre les deux, pondéré par l'effectif, de
+    {_n(_c["ic"][0])} avant la température, avec un intervalle à 95 % de {_n(_c["ic"][1])} à {_n(_c["ic"][2])}. La
+    température est réglée sur une moitié de la validation et appliquée à l'autre, dans les deux sens, à {_t1} et {_t2}.
+    Après elle, l'erreur est de {_n(_c["apres"]["erreur"])}, alors qu'un modèle parfaitement calibré donnerait sur
+    autant de photos une erreur médiane de {_n(_c["bruit"][0])} et au plus {_n(_c["bruit"][1])} dans 95 % des cas.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo, plt, service_s9):
+    # Je montre ce que coûte chaque écart de service, apparié aux mêmes photos inchangées.
+    _couleurs = {"orientation et couleur": "#2a78d6", "fichier": "#eb6834", "netteté": "#1baf7a",
+                 "cadrage": "#8a5cc2", "lumière": "#c08a00"}
+    _ch = service_s9["changements"]
+    _fig, _a = plt.subplots(figsize=(8, 6.4))
+    for _k, (_nom, _r) in enumerate(_ch.items()):
+        _m, _bas, _haut = (100 * _v for _v in _r["ecart"])
+        _a.barh(_k, _m, xerr=[[_m - _bas], [_haut - _m]], capsize=3, color="#b5b3ad" if _r["temoin"] else _couleurs[_r["famille"]],
+                hatch="//" if _r["temoin"] else None, edgecolor="#52514e" if _r["temoin"] else "none")
+    for _famille, _couleur in _couleurs.items():
+        _a.barh(0, 0, color=_couleur, label=_famille)  # légende seule
+    _a.barh(0, 0, color="#b5b3ad", hatch="//", edgecolor="#52514e", label="témoin de résolution")
+    _a.axvline(0, color="#52514e", lw=1)
+    _a.set_yticks(range(len(_ch)), list(_ch), fontsize=8)
+    _a.invert_yaxis()
+    _a.set_xlabel("écart de bonnes réponses avec la photo inchangée (points)\nintervalle à 95 %", fontsize=9)
+    _a.tick_params(labelsize=8)
+    _a.legend(fontsize=8, loc="lower left")
+    _a.set_title("Ce que coûte chaque écart de service, sur les photos de validation", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(f"""
+    J'applique chaque écart aux {service_s9["n"]} photos de validation et je compare la réponse à celle de la même photo
+    inchangée, par le chemin de l'application. Les formats passent par un enregistrement en mémoire, comme un fichier
+    déposé. Pour rapetisser l'animal, je colle la photo réduite sur un fond agrandi pris dans un coin sans animal d'une
+    photo de validation, parmi {service_s9["n_fonds"]} coins. Les deux témoins donnent à l'animal le même nombre de
+    pixels qu'à la moitié et au tiers de sa taille, sans le recadrer, et séparent la perte de résolution de la perte de
+    cadrage. Chaque barre dit ce que coûte une photo de ce genre, pas ce que perd le service entier, car je ne connais
+    pas la fréquence de ces photos en service.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(absente_s9, appli_s9, mo, np, service_s9):
+    # J'insère dans ma réponse les chiffres calculés plus haut.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _taux = lambda t, d=1: f"{_pc(t[0], d)} % ({_pc(t[1], d)} à {_pc(t[2], d)} %)"
+    _cout = lambda e: f"{_n(-100 * e[0])} points ({_n(-100 * e[2])} à {_n(-100 * e[1])})"
+    _signe = lambda v: f"{100 * v:+.1f}".replace(".", ",")
+    _gain = lambda e: f"{_signe(e[0])} point{'s' if abs(100 * e[0]) >= 2 else ''} ({_signe(e[1])} à {_signe(e[2])})"
+    _inverse = lambda t: (1 - t[0], 1 - t[2], 1 - t[1])
+    _v, _h, _pa, _se = appli_s9["validation"], appli_s9["hors"], appli_s9["paires"], appli_s9["seul"]
+    _cal, _ch = appli_s9["calibration"], service_s9["changements"]
+    _race = lambda nom: _h["races"][_h["noms"].index(nom)]
+    _proba = lambda nom: _pc(_h["premiere"][_h["noms"].index(nom)])
+    _moitie, _tiers = _ch["animal à moitié de sa taille"], _ch["animal au tiers de sa taille"]
+    _t91, _t61 = _ch["91 pixels, témoin de la moitié"], _ch["61 pixels, témoin du tiers"]
+    _c60, _c80, _quart = _ch["coin de 60 %"], _ch["coin de 80 %"], _ch["quart de tour"]
+    mo.md(f"""
     **Votre réponse :** sur une image qui n'est ni un chat ni un chien, que renvoie le modèle ? Ses probabilités,
     qui somment toujours à 100 % sur les 37 races, permettent-elles de le détecter ? En service, qu'est-ce qui
     différera des images de test (photos d'utilisateurs, appareils, cadrage) ?
 
-    ...
+    #### 1
+
+    Le modèle renvoie toujours trois races parmi les {appli_s9["n_classes"]} et une carte Grad-CAM, avec des
+    probabilités faibles et étalées. Sur les {_h["n"]} images sans chat ni chien, la première race reçoit entre
+    {_pc(_h["premiere"].min())} et {_pc(_h["premiere"].max())} %, {_pc(float(np.median(_h["premiere"])))} % en
+    médiane (premier graphique de cette étape). La photo de l'astronaute devient un {_race("astronaut")} à
+    {_proba("astronaut")} %, et les pièces de monnaie un {_race("coins")} à {_proba("coins")} % (grille de cette
+    étape). Le modèle n'a aucune réponse pour dire qu'aucune race ne convient.
+
+    Les {appli_s9["n_classes"]} probabilités somment toujours à 100 %, et le modèle doit donner tout ce total à
+    des races de la liste. Pour ces images, l'entropie des probabilités va de {_n(_h["entropie"].min(), 2)} à
+    {_n(_h["entropie"].max(), 2)}, contre {_n(_h["uniforme"], 2)} pour une répartition égale entre les races et
+    {_n(_v["entropie"], 2)} en médiane sur les photos de validation. Le modèle étale donc sa probabilité sur un grand
+    nombre de races, bien plus que sur une photo de validation. Il ne choisit même pas d'espèce, puisqu'il donne aux chats entre
+    {_pc(_h["chats"].min(), 0)} et {_pc(_h["chats"].max(), 0)} % de sa probabilité, alors que sur les photos de
+    validation l'espèce dominante en reçoit {_pc(_v["espece"], 0)} % en médiane.
+
+    Sur les photos de validation, la première race reçoit {_pc(_v["mediane_juste"])} % en médiane quand elle est juste
+    et {_pc(_v["mediane_erreur"])} % quand elle est fausse. Pour le modèle, une image hors de la tâche ressemble ainsi à
+    une photo de chat ou de chien plus incertaine encore que ses erreurs.
+
+    La carte Grad-CAM n'avertit pas non plus. Elle montre une zone chaude sur la photo d'une tasse ou d'une fusée comme
+    sur celle d'un animal, même quand cette zone tombe à côté de l'objet, car chaque carte est ramenée entre 0 et 1 sur
+    son propre maximum, comme l'a montré l'étape 8. À l'écran, la carte seule ne distingue donc pas une image absurde
+    d'une vraie photo.
+
+    #### 2
+
+    En partie seulement. Un seuil sur la première probabilité, réglé sur la validation à {_pc(appli_s9["seuil"])} % pour
+    garder {_taux(_v["gardees"])} des photos, refuse les {_h["n"]} images sans chat ni chien, ce qui borne à
+    {_pc(_h["borne"])} % la part gardée d'images tirées comme celles-ci, avec 95 % de confiance (premier graphique de
+    cette étape). Sur la validation, il refuse {_v["rejetees"]} des {_v["n"]} photos, dont {_v["rejetees_erreurs"]} des
+    {_v["erreurs"]} erreurs, si bien que les photos gardées sont justes à {_taux(_v["juste_gardees"])} contre
+    {_taux(_v["taux"])} pour toutes, un gain de {_gain(_v["gain_seuil"])}. Il écarte surtout des photos sur
+    lesquelles le modèle se trompe.
+
+    Il laisse pourtant passer les cas les plus proches de la tâche. Quand je retire une race de l'entraînement d'un
+    classifieur linéaire sur les mêmes vecteurs du réseau, ses photos passent le seuil propre à ce classifieur dans
+    {_taux(absente_s9["moyenne"], 0)} des cas en moyenne sur les {absente_s9["n"]} races, de {_pc(absente_s9["min"], 0)}
+    à {_pc(absente_s9["max"], 0)} % selon la race, et {absente_s9["moitie"]} races passent à 50 % ou plus. Un chat ou un
+    chien d'une race absente de la liste recevra donc souvent une race connue sans être refusé. Deux animaux côte à côte
+    passent dans {_taux(_pa["gardees"])} des cas, {_cout(_pa["ecart_seul"])} de moins que l'animal de gauche seul dans la
+    même mise en page, et parmi les {_pa["n_gardees"]} paires gardées, la première race n'est aucun des deux animaux
+    pour {_pa["aucun_gardees"]} d'entre elles.
+
+    Ce seuil mesure à quel point une photo est inhabituelle, et non si elle montre un chat ou un chien. Un animal réduit
+    au tiers de sa taille est refusé pour {_taux(_inverse(_tiers["gardees"]), 0)} des photos, et le modèle se trompe sur
+    {_taux(_inverse(_tiers["juste_rejetees"]), 0)} des photos refusées. Le seuil écarte ainsi les photos peu fiables
+    comme les images étrangères, ce qui sert en service sans garantir qu'une image hors de la tâche sera reconnue.
+
+    La probabilité affichée n'est pas non plus une probabilité d'avoir raison. La première probabilité vaut
+    {_pc(_cal["confiance_moyenne"])} % en moyenne pour {_pc(_v["taux"][0])} % de bonnes réponses, avec une erreur de
+    calibration de {_n(_cal["ic"][0], 3)} et un intervalle à 95 % de {_n(_cal["ic"][1], 3)} à {_n(_cal["ic"][2], 3)}
+    (deuxième graphique de cette étape). Le modèle se montre moins sûr de lui que ses résultats ne le justifient. Une
+    température réglée sur chaque moitié de la validation et appliquée à l'autre ramène l'erreur à
+    {_n(_cal["apres"]["erreur"], 3)} sur les {_v["n"]} photos, sous les {_n(_cal["bruit"][1], 3)} qu'un modèle
+    parfaitement calibré ne dépasserait qu'une fois sur vingt avec autant de photos.
+
+    L'affichage de l'application brouille encore la lecture. Il ne montre que trois valeurs arrondies, qui somment à
+    {_pc(_v["somme_trois"])} % en moyenne sur la validation et indiquent « 0 % » pour {_v["zero_affiche"]} des
+    {_v["n"]} photos, et son lecteur ne voit ni les 100 % de la question, ni la part laissée aux autres races.
+
+    #### 3
+
+    Le cadrage, l'orientation, le fichier et la netteté différeront. Je mesure chacun sur les photos de validation
+    modifiées comme une photo d'utilisateur, en comparant chaque réponse à celle de la même photo inchangée, et chaque
+    écart porte son intervalle apparié à 95 % (troisième graphique de cette étape). Chaque écart dit ce que coûte une
+    photo de ce genre, car je ne connais pas leur fréquence en service.
+
+    Parmi les écarts qui laissent une photo lisible, le cadrage coûte le plus. Réduit à la moitié de sa taille sur un
+    fond réel, l'animal coûte {_cout(_moitie["ecart"])}, et au tiers, la part de bonnes réponses tombe à
+    {_taux(_tiers["taux"])}, soit {_cout(_tiers["ecart"])} de moins. La seule perte de résolution, sans recadrage,
+    coûte {_cout(_t91["ecart"])} à la moitié et {_cout(_t61["ecart"])} au tiers. C'est donc la petite taille de
+    l'animal dans le cadre qui trompe le modèle, plus que la perte de pixels. Un recadrage sur un coin de 60 % du petit
+    côté coûte {_cout(_c60["ecart"])}, et {_c60["moins_moitie"][0]} des {_c60["moins_moitie"][1]} photos y gardent
+    moins de la moitié de l'animal, contre {_cout(_c80["ecart"])} et {_c80["moins_moitie"][0]} photos pour un coin de
+    80 %.
+
+    L'application ignore la balise d'orientation du fichier, et le nombre de photos de validation dont la balise
+    demande de les tourner est de {appli_s9["orientation"][0]} sur {appli_s9["orientation"][1]}. Un quart de tour coûte {_cout(_quart["ecart"])}, et le panneau de
+    l'application montre alors la photo couchée, alors qu'une image en miroir change la part de bonnes réponses de
+    {_gain(_ch["miroir"]["ecart"])} seulement. Une photo enregistrée de côté sera bien plus souvent mal lue qu'au test.
+
+    Le fichier compte aussi. Le dépôt refuse un fichier .heic, le format par défaut des photos d'iPhone, que la
+    bibliothèque d'images installée ne lit pas non plus. Un PNG 16 bits en niveaux de gris devient blanc à la
+    conversion en RGB et ne donne plus que {_taux(_ch["PNG 16 bits en niveaux de gris"]["taux"])} de bonnes réponses,
+    sans aucun message d'erreur, et une photo en noir et blanc coûte {_cout(_ch["noir et blanc"]["ecart"])}.
+
+    Un flou fort coûte {_cout(_ch["flou fort"]["ecart"])}, une photo de 64 pixels de côté {_cout(_ch["64 pixels"]["ecart"])}
+    et une compression JPEG de qualité 10 {_cout(_ch["JPEG qualité 10"]["ecart"])}. Une photo nettement assombrie coûte
+    {_cout(_ch["assombrie"]["ecart"])}, alors qu'une photo éclaircie et une compression JPEG de qualité 30 ne changent rien de
+    mesurable. L'application saute aussi la réduction préalable du test. Cela change {_v["changees"]} des {_v["n"]}
+    réponses de validation, dont {_v["appli_seule"]} deviennent justes et {_v["test_seul"]} fausses, et le score du test
+    vaut donc encore pour elle.
     """)
     return
 
@@ -3031,19 +3666,145 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    bouton_test,
+    cout_ft6,
+    fils_defaut,
+    historique_ft,
+    img_tr,
+    img_va,
+    mo,
+    modele_ft,
+    modeles_imagenet,
+    nn,
+    np,
+    temps_cpu,
+    time,
+    torch,
+    tp,
+    y_tr,
+    y_va,
+):
+    # Je mesure le coût sur le processeur, sur des copies du modèle retenu, à côté des opérations par image.
+    import copy as _copy
+
+    from torch.utils.flop_counter import FlopCounterMode as _Compteur
+
+    tp.bloquer_si(not tp.lance(bouton_test), mo, "Évaluez d'abord la configuration retenue sur le test, à l'étape 7.")
+    _debut = time.perf_counter()
+    _x = tp.DatasetImages(img_va[:1], y_va[:1], tp.transformation(160))[0][0][None]  # une image préparée
+    _modeles = {"efficientnet_b0": _copy.deepcopy(modele_ft).cpu().eval(),
+                "resnet18": _copy.deepcopy(modeles_imagenet["resnet18"]).cpu().eval()}  # copies, jamais l'original
+    _temps = {(_n, _f): temps_cpu(_m, _x, _f) for _n, _m in _modeles.items() for _f in (1, fils_defaut)}
+    _gflops = {}
+    for _n, _m in _modeles.items():
+        with torch.no_grad(), _Compteur(display=False) as _c:
+            _m(_x)
+        _gflops[_n] = _c.get_total_flops() / 1e9
+
+    _cfg = historique_ft["config"]
+    _etages = _cfg.get("étages dégelés", _cfg.get("blocs dégelés"))
+    _ix = np.random.default_rng(0).choice(len(img_tr), 96, replace=False)
+    _ds = tp.DatasetImages([img_tr[_i] for _i in _ix], [y_tr[_i] for _i in _ix],
+                           tp.transformation(160, augmentation=True), pre_redim=184)
+    _ds_va = tp.DatasetImages(img_va[:128], y_va[:128], tp.transformation(160), pre_redim=184)
+    _fils_avant = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        _m = geler_backbone(_copy.deepcopy(modele_ft).cpu(), _etages)
+        _opt = creer_optimiseur(_m, float(_cfg["lr tête"]), float(_cfg["lr backbone"]))
+        _chargeur = torch.utils.data.DataLoader(_ds, batch_size=32, shuffle=True, num_workers=0)
+        _t = time.perf_counter()
+        entrainer_une_epoque(_m, _chargeur, _opt, nn.CrossEntropyLoss(label_smoothing=0.1), torch.device("cpu"))
+        _t_epoque = time.perf_counter() - _t
+        _m.eval()
+        _t = time.perf_counter()
+        with torch.no_grad():
+            for _xb, _ in torch.utils.data.DataLoader(_ds_va, batch_size=64):
+                _m(_xb)  # sans tp.predire, resté sur processeur
+        _t_validation = time.perf_counter() - _t
+    finally:
+        torch.set_num_threads(_fils_avant)
+    _estime = _cfg["époques"] * (_t_epoque / len(_ds) * len(img_tr) + _t_validation / len(_ds_va) * len(img_va))
+    cout_s10 = {"temps": _temps, "fils": fils_defaut, "gflops": _gflops,
+                "parametres": tp.nombre_parametres(modele_ft),
+                "entrainables": cout_ft6[_etages]["entrainables"],
+                "epoque": (_t_epoque, len(_ds)), "validation": (_t_validation, len(_ds_va)), "fils_estimation": 1,
+                "estime": _estime, "epoques": _cfg["époques"], "puce": historique_ft.get("durée (s)"),
+                "appareil": str(tp.appareil()), "version": torch.__version__,
+                "duree": time.perf_counter() - _debut}
+    return (cout_s10,)
+
+
+@app.cell(hide_code=True)
+def _(
+    descripteurs_classiques,
+    img_te,
+    intervalle,
+    n_tirages_fe,
+    np,
+    pred_ft,
+    svm_classique,
+    tp,
+    y_te,
+):
+    # Je reprends la baseline sur le test de l'étape 7 et je l'apparie au modèle retenu, image par image.
+    _ds = tp.DatasetImages(img_te, y_te, transform=lambda x: x)
+    _base = svm_classique.predict(np.stack([descripteurs_classiques(_ds.image_brute(_i)) for _i in range(len(_ds))]))
+    _y = np.asarray(y_te)
+    _jb, _jm = _base == _y, np.asarray(pred_ft) == _y
+    _taux = float(_jb.mean())
+    _demi = 1.96 * np.sqrt(_taux * (1 - _taux) / len(_y))  # formule de l'énoncé
+    _tirages = np.random.default_rng(0).integers(0, len(_y), (n_tirages_fe, len(_y)))
+    fiche_s10 = {"taux": _taux, "ic": (_taux - _demi, _taux + _demi), "justes": int(_jb.sum()), "n": len(_y),
+                 "C": svm_classique[-1].C, "ecart": intervalle(_jm.astype(float) - _jb, _tirages),
+                 "modele_seul": int((_jm & ~_jb).sum()), "baseline_seule": int((_jb & ~_jm).sum())}
+    return (fiche_s10,)
+
+
+@app.cell(hide_code=True)
+def _(
+    appli_s9,
+    cout_s10,
+    fiche_s10,
+    historique_ft,
+    mo,
+    paires_t7,
+    resume_ft6,
+    resume_g8,
+    service_s9,
+    test_t7,
+):
+    # J'insère dans la fiche les chiffres calculés dans le notebook.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _f, _c, _t, _cfg = fiche_s10, cout_s10, test_t7, historique_ft["config"]
+    _ch, _cal = service_s9["changements"], appli_s9["calibration"]
+    _retenu = resume_ft6[("fixe", 0, 3e-4)]
+    _taux = lambda t: f"{_pc(t[0])} % ({_pc(t[1])} à {_pc(t[2])} %)"
+    _cout = lambda e: f"{_n(-100 * e[0])} points ({_n(-100 * e[2])} à {_n(-100 * e[1])})"
+    _paires = paires_t7["principales"]
+    _ms = lambda modele, fils: _n(_c["temps"][modele, fils], 0)
+    mo.md(f"""
     | Rubrique | Votre réponse |
     |---|---|
     | Problème métier | Reconnaître la race d'un animal à partir d'une photo |
-    | Baseline classique et son score (test) | ... |
-    | Modèle retenu et pourquoi | ... |
-    | Métrique principale et score obtenu (test, avec son intervalle à 95 %) | ... |
-    | Coût (temps d'entraînement, temps d'inférence, matériel) | ... |
-    | Principaux cas d'échec | ... |
-    | Le deep learning est-il justifié ici ? | ... |
-    | Déployable en l'état ? Sinon, que manque-t-il ? | ... |
+    | Baseline classique et son score (test) | HOG, histogrammes de couleur et SVM à noyau RBF, avec C = {_f["C"]:g} choisi sur la validation. {_pc(_f["taux"])} % sur le test, soit {_f["justes"]} images sur {_f["n"]}, avec un intervalle à 95 % de {_pc(_f["ic"][0])} à {_pc(_f["ic"][1])} %. |
+    | Modèle retenu et pourquoi | EfficientNet-B0, imposé par l'énoncé parce qu'il demande le moins d'opérations par image, mais pas le moins de temps sur mon processeur. Tête seule à 160 pixels, {_cfg["époques"]} époques à {_cfg["lr tête"]}, la moins coûteuse des configurations de fine-tuning de l'étape 6 que la validation ne départage pas, à {_taux(_retenu["ic"])} en moyenne sur {len(_retenu["taux"])} graines. |
+    | Métrique principale et score obtenu (test, avec son intervalle à 95 %) | Accuracy, égale au rappel moyen par race puisque le test compte {_t["n"] // _t["n_classes"]} images par race. {_pc(_t["taux"])} % sur {_t["n"]} images, avec un intervalle à 95 % de {_pc(_t["ic"][0])} à {_pc(_t["ic"][1])} %. |
+    | Coût (temps d'entraînement, temps d'inférence, matériel) | {_n(_c["gflops"]["efficientnet_b0"], 2)} milliard d'opérations par image contre {_n(_c["gflops"]["resnet18"], 2)} pour resnet18, qui tourne pourtant {_n(_c["temps"]["efficientnet_b0", 1] / _c["temps"]["resnet18", 1], 0)} fois plus vite avec 1 fil sur mon processeur. Inférence de {_ms("efficientnet_b0", 1)} ms avec 1 fil et {_ms("efficientnet_b0", _c["fils"])} ms avec les {_c["fils"]} fils par défaut, sur le processeur de mon Mac avec PyTorch {_c["version"]}. Entraînement de {_c["puce"]} s sur sa puce graphique ({_c["appareil"]}), environ {_n(_c["estime"] / 60)} minutes extrapolées sur son processeur avec 1 fil, pour {f"{_c['entrainables']:,}".replace(",", " ")} poids entraînés sur {_n(_c["parametres"] / 1e6, 2)} millions. |
+    | Principaux cas d'échec | Toute image hors des {_t["n_classes"]} races reçoit quand même une race. Les races proches, puisque {len(_paires)} paires réunissent {sum(_q[2] + _q[3] for _q in _paires)} des {_t["modele"]["erreurs"]} erreurs du test et que les erreurs entre un chat et un chien se limitent à {_t["modele"]["entre_especes"]}. Les petits animaux, avec {_taux(resume_g8["tiers"][0]["taux"])} d'erreurs dans le tiers où l'animal est le plus petit, et en service les photos d'un animal petit dans le cadre, tournées ou floues. |
+    | Le deep learning est-il justifié ici ? | Oui face à la baseline, avec {_n(100 * _f["ecart"][0])} points de plus sur les mêmes images de test, de {_n(100 * _f["ecart"][1])} à {_n(100 * _f["ecart"][2])}, et {_f["modele_seul"]} images justes pour le seul modèle contre {_f["baseline_seule"]} pour la seule baseline, pour un réseau de {_n(_c["gflops"]["efficientnet_b0"], 2)} milliard d'opérations. Le gain vient du réseau pré-entraîné, puisque seule une couche linéaire est entraînée sur ses vecteurs figés et que, une fois les BatchNorm et les étages gelés figés, dégeler des étages n'a rien apporté de mesurable à l'étape 6. |
+    | Déployable en l'état ? Sinon, que manque-t-il ? | Non, car le modèle n'a pas de réponse « inconnu » et il lui manque un refus des images inhabituelles par le seuil de {_pc(appli_s9["seuil"])} % réglé sur la validation, une lecture de l'orientation, puisqu'un quart de tour coûte {_cout(_ch["quart de tour"]["ecart"])}, et des probabilités recalibrées, puisque l'erreur de calibration vaut {_n(_cal["ic"][0], 3)} ({_n(_cal["ic"][1], 3)} à {_n(_cal["ic"][2], 3)}). Il manque aussi le contrôle du format, puisqu'un PNG 16 bits gris ne donne que {_taux(_ch["PNG 16 bits en niveaux de gris"]["taux"])} de bonnes réponses, un cadrage sur l'animal, dont la part de bonnes réponses tombe à {_taux(_ch["animal au tiers de sa taille"]["taux"])} au tiers de sa taille, et un nombre de fils fixé, avec {_ms("efficientnet_b0", 1)} ms pour 1 fil contre {_ms("efficientnet_b0", _c["fils"])} ms pour {_c["fils"]}. Il manque surtout une mesure sur de vraies photos d'utilisateurs, puisque je ne connais pas la fréquence de chaque écart en service. |
     """)
     return
 
