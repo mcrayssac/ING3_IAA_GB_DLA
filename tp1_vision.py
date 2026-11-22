@@ -2499,8 +2499,29 @@ def _(mo):
 def grad_cam(modele, couche, image, classe=None):
     """image : tenseur (1, 3, H, W). Renvoie une carte numpy (h, w) dans [0, 1] pour `classe`
     (par défaut, la classe prédite)."""
-    # TODO 7
-    raise NotImplementedError("À compléter")
+    import torch  # imports des cellules invisibles ici
+
+    gardes = {}
+
+    def avant(module, entree, sortie):
+        if not sortie.requires_grad:
+            sortie.requires_grad_(True)  # réseau entièrement gelé
+        gardes["A"] = sortie
+
+    mode = modele.training
+    crochet = couche.register_forward_hook(avant)
+    try:
+        modele.eval()  # statistiques BatchNorm figées
+        scores = modele(image)
+        c = int(scores[0].argmax()) if classe is None else int(classe)
+        (G,) = torch.autograd.grad(scores[0, c], gardes["A"])  # sans remplir les .grad
+    finally:
+        crochet.remove()
+        modele.train(mode)
+    A, G = gardes["A"][0].detach(), G[0]
+    carte = torch.relu((G.mean(dim=(1, 2))[:, None, None] * A).sum(0))
+    carte = (carte - carte.min()) / (carte.max() - carte.min() + 1e-8)
+    return carte.cpu().numpy()
 
 
 @app.cell(hide_code=True)
@@ -2532,9 +2553,335 @@ def _(classes, ds_test_ft, mo, modele_ft, np, ok_todo7, pred_ft, tp, y_te):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(Image, np):
+    def recadrer_masque(masque):
+        """Je recadre un masque de l'image d'origine comme l'image elle-même, réduction à 368 pixels, petit côté à 184
+        puis à 182 et recadrage central de 160, au plus proche voisin pour garder les valeurs du masque, et je renvoie un tableau (160, 160)."""
+        from torchvision import transforms as T
+
+        masque = masque.copy()
+        masque.thumbnail((368, 368), Image.NEAREST)
+        w, h = masque.size
+        r = 184 / min(w, h)
+        masque = masque.resize((max(1, round(w * r)), max(1, round(h * r))), Image.NEAREST)
+        geometrie = T.Compose([T.Resize(int(160 * 1.14), interpolation=T.InterpolationMode.NEAREST), T.CenterCrop(160)])
+        return np.asarray(geometrie(masque))
+
+    return (recadrer_masque,)
+
+
+@app.cell(hide_code=True)
+def _(Image, Path, np, recadrer_masque, tp):
+    def zones_image(image):
+        """Pour une image, je renvoie le masque de l'animal recadré, de valeurs 1 pour l'animal, 2 pour le fond et
+        3 pour le contour incertain, et la boîte de la tête recadrée, chacun à None s'il manque ou s'il est vide. Pour
+        une image synthétique, le carré central dont le côté vaut la moitié de l'image tient lieu des deux."""
+        import xml.etree.ElementTree as ET
+
+        if isinstance(image, Image.Image):
+            carre = np.zeros((160, 160), bool)
+            carre[40:120, 40:120] = True
+            return {"trimap": np.where(carre, 1, 2), "tete": carre}
+        annotations, nom = tp.DONNEES / "oxford-iiit-pet" / "annotations", Path(image).stem
+        trimap = tete = None
+        fichier = annotations / "trimaps" / f"{nom}.png"
+        if fichier.exists():
+            trimap = recadrer_masque(Image.open(fichier))
+            trimap = trimap if (trimap != 2).any() else None
+        fichier = annotations / "xmls" / f"{nom}.xml"
+        if fichier.exists():
+            b = ET.parse(fichier).getroot().find("object/bndbox")
+            x1, y1, x2, y2 = (int(float(b.find(k).text)) for k in ("xmin", "ymin", "xmax", "ymax"))
+            w, h = Image.open(image).size
+            boite = np.zeros((h, w), np.uint8)
+            boite[y1:y2, x1:x2] = 255
+            tete = recadrer_masque(Image.fromarray(boite)) > 0
+            tete = tete if tete.any() else None
+        return {"trimap": trimap, "tete": tete}
+
+    return (zones_image,)
+
+
+@app.cell(hide_code=True)
+def _(np, torch):
+    def poids_zone(carte, zone):
+        """Je renvoie la part du poids de la carte, agrandie à la taille de la zone comme le fait tp.superposer, qui
+        tombe dans la zone, et si le centre de la position la plus chaude de la grille tombe dans la zone. Une carte
+        nulle ne tombe nulle part."""
+        grande = torch.nn.functional.interpolate(torch.tensor(carte)[None, None].float(), size=zone.shape,
+                                                 mode="bilinear", align_corners=False)[0, 0].numpy()
+        if grande.sum() <= 0:
+            return 0.0, False
+        cy, cx = np.unravel_index(np.argmax(carte), carte.shape)
+        pas = zone.shape[0] // carte.shape[0]  # 32 pixels à 160
+        return float(grande[zone].sum() / grande.sum()), bool(zone[pas * cy + pas // 2, pas * cx + pas // 2])
+
+    return (poids_zone,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    classes,
+    ds_test_ft,
+    img_te,
+    intervalle,
+    mo,
+    modele_ft,
+    n_tirages_fe,
+    np,
+    ok_todo7,
+    poids_zone,
+    pred_ft,
+    time,
+    torch,
+    tp,
+    y_te,
+    zones_image,
+):
+    # Je calcule les cartes du test, puis je remplace chaque zone pour mesurer la réponse.
+    tp.bloquer_si(not ok_todo7, mo, "Terminez le TODO 7 pour appliquer Grad-CAM.")
+    _debut = time.perf_counter()
+    _dev, _couche = tp.appareil(), modele_ft.features[-1]
+    _y, _p = np.asarray(y_te), np.asarray(pred_ft)
+    _garde, _trimaps, _cartes, _vraies = [], [], [], []
+    for _i in range(len(_y)):
+        _t = zones_image(img_te[_i])["trimap"]
+        if _t is None:
+            continue  # masque vide ou absent
+        _x = ds_test_ft[_i][0][None].to(_dev)
+        _garde.append(_i)
+        _trimaps.append(_t)
+        _cartes.append(grad_cam(modele_ft, _couche, _x))
+        _vraies.append(_cartes[-1] if _y[_i] == _p[_i] else grad_cam(modele_ft, _couche, _x, classe=int(_y[_i])))
+    _garde, _trimaps = np.array(_garde), np.array(_trimaps)
+    _zones = _trimaps != 2  # animal et contour
+    _juste = _p[_garde] == _y[_garde]
+    _poids = [poids_zone(_c, _z) for _c, _z in zip(_cartes, _zones)]
+    _champ = []
+    for _i in _garde[np.random.default_rng(0).permutation(len(_garde))[:20]]:  # tirées au hasard
+        _x = ds_test_ft[_i][0][None].to(_dev).requires_grad_(True)
+        _a = modele_ft.features(_x)[0]
+        _s = (modele_ft.classifier[1].weight[int(_p[_i])][:, None, None] * _a).sum(0)
+        _h, _w = _s.shape
+        (_g,) = torch.autograd.grad(_s[_h // 2, _w // 2], _x)
+        _g = _g[0].abs().sum(0).cpu().numpy()
+        _pas = _g.shape[0] // _h
+        _champ.append(_g[_pas * (_h // 2):_pas * (_h // 2 + 1), _pas * (_w // 2):_pas * (_w // 2 + 1)].sum() / _g.sum())
+    cartes_g8 = {"indices": _garde, "juste": _juste, "trimaps": _trimaps, "zones": _zones,
+                 "aire": _zones.mean(axis=(1, 2)), "cartes": np.array(_cartes), "vraies": np.array(_vraies),
+                 "poids": np.array([_q[0] for _q in _poids]), "chaud": np.array([_q[1] for _q in _poids]),
+                 "champ": float(np.mean(_champ)), "n_champ": len(_champ), "exclues": len(_y) - len(_garde)}
+    _gardees = {"fond": lambda t: t != 2, "fond_contour": lambda t: t == 1, "interieur": lambda t: t != 1,
+                "animal": lambda t: t == 2}  # zone gardée, reste à 0
+    _tirages = np.random.default_rng(0).integers(0, len(_garde), (n_tirages_fe, len(_garde)))
+    cause_g8 = {"chance": 1 / len(classes), "entiere": intervalle(_juste, _tirages)}
+    _images = torch.stack([ds_test_ft[_i][0] for _i in _garde])
+    modele_ft.eval()
+    with torch.no_grad():
+        for _nom, _f in _gardees.items():
+            _r = []
+            for _k in range(0, len(_garde), 64):
+                _x = _images[_k:_k + 64].to(_dev)
+                _m = torch.tensor(np.stack([_f(_t) for _t in _trimaps[_k:_k + 64]]), device=_dev)[:, None].float()
+                _r.append(modele_ft(_x * _m).argmax(1).cpu().numpy())
+            _r = np.concatenate(_r) == _y[_garde]
+            cause_g8[_nom] = {"taux": intervalle(_r, _tirages), "ecart": intervalle(_r.astype(float) - _juste, _tirages),
+                              "corrigees": int((_r & ~_juste).sum()), "cassees": int((~_r & _juste).sum()), "juste": _r}
+    _hors = ~cartes_g8["chaud"] & ~_juste
+    _sur = cartes_g8["chaud"] & ~_juste
+    cause_g8["fond_hors"] = (int((cause_g8["fond"]["juste"] & _hors).sum()), int(_hors.sum()))
+    cause_g8["fond_sur"] = (int((cause_g8["fond"]["juste"] & _sur).sum()), int(_sur.sum()))
+    cartes_g8["duree"] = time.perf_counter() - _debut
+    mo.md(f"Je calcule les cartes et le test de cause sur {len(_garde)} images de test en "
+          f"{cartes_g8['duree']:.0f} s, et je laisse de côté {cartes_g8['exclues']} image dont le masque est vide.")
+    return cartes_g8, cause_g8
+
+
+@app.cell(hide_code=True)
+def _(img_va, mo, modele_ft, np, ok_todo7, poids_zone, tp, y_va, zones_image):
+    # Je mesure, sur la validation, où tombe la carte par rapport à la tête.
+    tp.bloquer_si(not ok_todo7, mo, "Terminez le TODO 7 pour appliquer Grad-CAM.")
+    _dev, _couche = tp.appareil(), modele_ft.features[-1]
+    _ds = tp.DatasetImages(img_va, y_va, tp.transformation(160), pre_redim=184)
+    _cartes, _tetes = [], []
+    for _i in range(len(img_va)):
+        _z = zones_image(img_va[_i])["tete"]
+        if _z is not None:
+            _tetes.append(_z)
+            _cartes.append(grad_cam(modele_ft, _couche, _ds[_i][0][None].to(_dev)))
+    _tetes, _moy = np.array(_tetes), np.mean(_cartes, axis=0)
+    _modele = [poids_zone(_c, _z) for _c, _z in zip(_cartes, _tetes)]
+    tete_g8 = {"n": len(_tetes), "exclues": len(img_va) - len(_tetes), "aire": _tetes.mean(axis=(1, 2)),
+               "poids": np.array([_q[0] for _q in _modele]), "chaud": np.array([_q[1] for _q in _modele]),
+               "moyenne": np.array([poids_zone(_moy, _z)[0] for _z in _tetes]),
+               "centre": _tetes[:, _tetes.shape[1] // 2, _tetes.shape[2] // 2]}
+    return (tete_g8,)
+
+
+@app.cell(hide_code=True)
+def _(cartes_g8, classes, intervalle, n_tirages_fe, np, paires_t7, poids_zone, pred_ft, tete_g8, y_te):
+    # Je compare chaque carte à la surface de la zone, à la carte moyenne et au point central.
+    _ic = lambda v: (intervalle(v, np.random.default_rng(0).integers(0, len(v), (n_tirages_fe, len(v))))
+                     if len(v) else (float("nan"),) * 3)
+    _c = cartes_g8
+    _moy = _c["cartes"].mean(axis=0)
+    _n, _h, _w = _c["zones"].shape
+    _test = {"aire": _c["aire"], "poids": _c["poids"], "chaud": _c["chaud"],
+             "moyenne": np.array([poids_zone(_moy, _z)[0] for _z in _c["zones"]]),
+             "centre": _c["zones"][:, _h // 2, _w // 2]}
+    _groupes = {"tous": np.ones(_n, bool), "justes": _c["juste"], "erreurs": ~_c["juste"]}
+    _mesures = lambda d, f: {"n": int(f.sum()), "aire": _ic(d["aire"][f]), "moyenne": _ic(d["moyenne"][f]),
+                             "poids": _ic(d["poids"][f]), "ecart": _ic((d["poids"] - d["moyenne"])[f]),
+                             "centre": _ic(d["centre"][f]), "chaud": _ic(d["chaud"][f]),
+                             "chaud_centre": _ic(d["chaud"][f].astype(float) - d["centre"][f])}
+    resume_g8 = {_g: _mesures(_test, _f) for _g, _f in _groupes.items()}
+    resume_g8["tete"] = _mesures(tete_g8, np.ones(tete_g8["n"], bool))
+    _d, _j = _test["poids"] - _test["moyenne"], _c["juste"]
+    _rng = np.random.default_rng(0)
+    _tj = _rng.integers(0, max(_j.sum(), 1), (n_tirages_fe, _j.sum()))
+    _te = _rng.integers(0, max((~_j).sum(), 1), (n_tirages_fe, (~_j).sum()))
+    _diff = _d[_j][_tj].mean(axis=1) - _d[~_j][_te].mean(axis=1)  # tirages dans chaque groupe
+    resume_g8["juste_moins_erreur"] = (float(_d[_j].mean() - _d[~_j].mean()), float(np.percentile(_diff, 2.5)),
+                                       float(np.percentile(_diff, 97.5)))
+    _chaud = _c["chaud"]
+    resume_g8["hors"] = {"erreurs": int((~_chaud & ~_j).sum()), "justes": int((~_chaud & _j).sum())}
+    _excentre = ~_test["centre"]
+    resume_g8["excentre"] = (int(_excentre.sum()), int((_chaud & _excentre).sum()),
+                             float(_c["aire"][_excentre].mean()) if _excentre.any() else float("nan"))
+    resume_g8["tiers"] = [{"aire": (float(_c["aire"][_t].min()), float(_c["aire"][_t].max())), "n": len(_t),
+                           "erreurs": int((~_j[_t]).sum()), "justes": int(_j[_t].sum()), "taux": _ic(~_j[_t]),
+                           "hors_erreurs": int((~_chaud[_t] & ~_j[_t]).sum()),
+                           "hors_justes": int((~_chaud[_t] & _j[_t]).sum())}
+                          for _t in np.array_split(np.argsort(_c["aire"], kind="stable"), 3)]  # tiers par rang
+    _y, _p = np.asarray(y_te)[_c["indices"]], np.asarray(pred_ft)[_c["indices"]]
+    _principales = {frozenset((_a, _b)) for _a, _b, _, _ in paires_t7["principales"]}
+    _dans = np.array([frozenset((classes[_a], classes[_b])) in _principales for _a, _b in zip(_y, _p)], bool)
+    resume_g8["paires"] = {"sur": (int((_dans & _chaud & ~_j).sum()), int((_chaud & ~_j).sum())),
+                           "hors": (int((_dans & ~_chaud & ~_j).sum()), int((~_chaud & ~_j).sum()))}
+    _candidats = np.flatnonzero(~_chaud & ~_j)
+    resume_g8["grille"] = _candidats[np.argsort(_d[_candidats], kind="stable")][:4]  # positions dans cartes_g8
+    return (resume_g8,)
+
+
+@app.cell(hide_code=True)
+def _(cartes_g8, couleurs_fe, mo, plt, resume_g8, tete_g8):
+    # Je montre où tombe la carte, à côté de la surface de la zone et d'une référence qui ignore l'image.
+    _lignes = (("tous", "test, toutes les images"), ("justes", "test, réponses justes"), ("erreurs", "test, erreurs"),
+               ("tete", "validation, tête"))
+    _fig, _axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
+    for _a, (_cle, _ref, _titre) in zip(_axes, (("poids", "moyenne", "poids de la carte dans la zone"),
+                                               ("chaud", "centre", "point le plus chaud dans la zone"))):
+        for _k, (_g, _) in enumerate(_lignes):
+            _m, _bas, _haut = (100 * _v for _v in resume_g8[_g][_cle])
+            _a.errorbar(_m, _k, xerr=[[_m - _bas], [_haut - _m]], fmt="o", capsize=4, color=couleurs_fe["efficientnet_b0"],
+                        label="carte du modèle" if _k == 0 else None)
+            _a.plot(100 * resume_g8[_g]["aire"][0], _k, "|", ms=14, mew=2, color="#52514e",
+                    label="surface de la zone" if _k == 0 else None)
+            _a.plot(100 * resume_g8[_g][_ref][0], _k, "x", ms=8, mew=2, color="#52514e",
+                    label=("carte moyenne" if _ref == "moyenne" else "point central") if _k == 0 else None)
+        _a.set_yticks(range(len(_lignes)), [_t for _, _t in _lignes], fontsize=8)
+        _a.set_xlabel("part (%)", fontsize=9)
+        _a.set_title(_titre, fontsize=9)
+        _a.tick_params(labelsize=8)
+        _a.legend(fontsize=7, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=3, frameon=False)
+    _axes[0].invert_yaxis()  # axe partagé, une fois
+    _fig.suptitle("Où tombe la carte Grad-CAM, sur l'animal au test et sur la tête en validation", fontsize=10)
+    _fig.tight_layout()
+    _g = cartes_g8["cartes"].shape[1]
+    mo.vstack([_fig, mo.md(f"""
+    La zone est l'animal et son contour sur les {len(cartes_g8["indices"])} images de test dont le masque est utilisable,
+    et la boîte de la tête sur les {tete_g8["n"]} images de validation qui en ont une, {tete_g8["exclues"]} n'en ayant
+    pas. À gauche, je mesure la part de la carte agrandie qui tombe dans la zone, à côté de la même part pour la carte
+    moyenne de toutes les images. À droite, je regarde si le centre de la position la plus chaude de la grille de
+    {_g} × {_g} tombe dans la zone, à côté du point central de l'image. La carte moyenne et le point central ignorent
+    l'image, et chaque point porte son intervalle à 95 %.
+
+    Pour ce modèle, Grad-CAM se confond avec la carte d'activation de classe, car la couche de sortie du réseau est une
+    seule couche linéaire sur la moyenne des activations. La carte montre donc les positions dont les activations pèsent
+    le plus dans le score de la race.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(cartes_g8, classes, ds_test_ft, mo, np, pred_ft, resume_g8, tp, y_te):
+    # Je compare, pour quatre erreurs hors de l'animal, la carte prédite et la carte réelle.
+    _y, _p = np.asarray(y_te), np.asarray(pred_ft)
+    _imgs, _titres = [], []
+    for _k in resume_g8["grille"]:
+        _i = cartes_g8["indices"][_k]
+        _image = tp.denormaliser(ds_test_ft[_i][0])
+        _imgs += [_image, tp.superposer(_image, cartes_g8["cartes"][_k]), tp.superposer(_image, cartes_g8["vraies"][_k])]
+        _titres += [f"réel {classes[_y[_i]]}\nprédit {classes[_p[_i]]}", f"carte de {classes[_p[_i]]}\n(race prédite)",
+                    f"carte de {classes[_y[_i]]}\n(race réelle)"]
+    (mo.vstack([mo.md(f"Je montre {len(resume_g8['grille'])} erreurs dont le point le plus chaud tombe hors de l'animal, celles "
+                      "dont la carte met le moins de poids sur l'animal par rapport à la carte moyenne. Pour chacune, "
+                      "l'image, la carte de la race prédite et celle de la race réelle."),
+                tp.grille(_imgs, _titres, n_col=3, taille=2.4)])
+     if _imgs else mo.md("Aucune erreur n'a son point le plus chaud hors de l'animal."))
+    return
+
+
+@app.cell(hide_code=True)
+def _(cause_g8, couleurs_fe, mo, plt):
+    # Je mesure la réponse quand je remplace une zone par la couleur moyenne.
+    _barres = (("entiere", "image entière"), ("fond", "fond remplacé"), ("fond_contour", "fond et contour remplacés"),
+               ("interieur", "intérieur de l'animal remplacé"), ("animal", "animal et contour remplacés"))
+    _fig, _a = plt.subplots(figsize=(7, 3))
+    for _k, (_cle, _nom) in enumerate(_barres):
+        _m, _bas, _haut = (100 * _v for _v in (cause_g8[_cle] if _cle == "entiere" else cause_g8[_cle]["taux"]))
+        _a.barh(_k, _m, xerr=[[_m - _bas], [_haut - _m]], capsize=4,
+                color="#52514e" if _cle == "entiere" else couleurs_fe["efficientnet_b0"])
+    _a.axvline(100 * cause_g8["chance"], ls="--", color="#52514e", lw=1, label="hasard")
+    _a.set_yticks(range(len(_barres)), [_n for _, _n in _barres], fontsize=8)
+    _a.invert_yaxis()
+    _a.set_xlabel("bonnes réponses au test (%)\nintervalle à 95 %", fontsize=9)
+    _a.tick_params(labelsize=8)
+    _a.legend(fontsize=8, loc="lower right")
+    _a.set_title("Réponse du modèle quand une zone de l'image est remplacée", fontsize=10)
+    _fig.tight_layout()
+    _txt = ", ".join(f"{cause_g8[_c]['corrigees']} et {cause_g8[_c]['cassees']} pour {_n}"
+                     for _c, _n in (("fond", "le fond"), ("fond_contour", "le fond et le contour"),
+                                    ("interieur", "l'intérieur de l'animal"), ("animal", "l'animal et son contour")))
+    mo.vstack([_fig, mo.md(f"""
+    Je remplace une zone de chaque image de test par la couleur moyenne des images d'entraînement d'ImageNet, puis je
+    prédis de nouveau la race. Le contour est la bordure incertaine du masque, surtout le bord du pelage. Les erreurs
+    corrigées et les réponses justes perdues sont de {_txt}. Une zone remplacée donne une image qui ne ressemble à
+    aucune image d'entraînement, si bien que ces taux montrent quelle zone porte la réponse plus qu'ils ne mesurent une
+    précision réelle.
+    """)])
+    return
+
+
+@app.cell(hide_code=True)
+def _(cartes_g8, cause_g8, mo, paires_t7, resume_g8):
+    # J'insère dans ma réponse les chiffres calculés plus haut.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _pt = lambda v: f"{100 * v:+.1f}".replace(".", ",")
+    _r, _c, _t = resume_g8, cause_g8, resume_g8["tete"]
+    _petit, _grand = _r["tiers"][0], _r["tiers"][-1]
+    _hc = _t["chaud_centre"]
+    _pts = lambda v: "point" if abs(100 * v) < 2 else "points"
+    _g = cartes_g8["cartes"].shape[1]
+    mo.md(f"""
     Pour une erreur, la carte explique la classe prédite, donc la mauvaise ; pour comparer, appelez aussi
     `grad_cam(..., classe=vraie_classe)`. Grad-CAM aide à repérer un indice parasite ; il ne prouve pas que le
     modèle est fiable.
@@ -2542,7 +2889,79 @@ def _(mo):
     **Votre réponse :** le modèle regarde-t-il l'animal ou autre chose (fond, coussin, main) ?
     Les erreurs s'expliquent-elles par la zone regardée ?
 
-    ...
+    #### 1
+
+    Oui, le modèle tire sa réponse de l'animal. Quand je remplace l'animal et son contour par la couleur moyenne, il ne
+    trouve plus la race que pour {_pc(_c["animal"]["taux"][0])} % des {_r["tous"]["n"]} images de test, près des
+    {_pc(_c["chance"])} % du hasard, alors que remplacer le reste du fond le laisse à {_pc(_c["fond"]["taux"][0])} %
+    contre {_pc(_c["entiere"][0])} % pour l'image entière (second graphique de cette étape). Ce test change l'image et
+    mesure la réponse, il dit donc d'où vient la décision, ce que la carte seule ne peut pas dire. La carte se lit avec
+    prudence, car les photos centrent l'animal. Un point fixe au centre de l'image tombe sur l'animal pour
+    {_pc(_r["tous"]["centre"][0])} % des images, plus souvent que le point le plus chaud de la carte,
+    {_pc(_r["tous"]["chaud"][0])} %, si bien qu'une carte posée sur l'animal ne prouve rien à elle seule.
+
+    L'animal et son contour couvrent {_pc(_r["tous"]["aire"][0])} % de l'image, la carte du modèle y met
+    {_pc(_r["tous"]["poids"][0])} % de son poids et la carte moyenne de toutes les images, une carte qui ignore l'image,
+    {_pc(_r["tous"]["moyenne"][0])} % (premier graphique de cette étape). L'écart de {_pc(_r["tous"]["ecart"][0])}
+    points, avec un intervalle à 95 % de {_pc(_r["tous"]["ecart"][1])} à {_pc(_r["tous"]["ecart"][2])}, montre que la
+    carte se déplace avec l'animal au-delà de ce que donne le cadrage. Quand l'animal n'est pas au centre, sur
+    {_r["excentre"][0]} images où il ne couvre que {_pc(_r["excentre"][2], 0)} % de l'image, le point le plus chaud
+    tombe encore sur lui pour {_r["excentre"][1]} d'entre elles. La carte suit donc l'animal là où il se trouve, et pas
+    seulement le centre de la photo. Sur la validation, où les têtes sont annotées, la tête couvre
+    {_pc(_t["aire"][0])} % de l'image, et le point le plus chaud y tombe pour {_pc(_t["chaud"][0])} % des images contre
+    {_pc(_t["centre"][0])} % pour le point central, soit {_pt(_hc[0])} points, de {_pt(_hc[1])} à {_pt(_hc[2])}, ce
+    qui reste une attirance modeste vers la tête.
+
+    Le contour de l'animal porte une part de la réponse. Remplacer le fond et le contour, en ne gardant que l'intérieur
+    de l'animal, coûte {_n(-100 * _c["fond_contour"]["ecart"][0])} points, de {_n(-100 * _c["fond_contour"]["ecart"][2])} à
+    {_n(-100 * _c["fond_contour"]["ecart"][1])}, et remplacer l'intérieur de l'animal en gardant son contour laisse
+    encore {_pc(_c["interieur"]["taux"][0])} % de bonnes réponses. Le bord du pelage et la silhouette portent donc une
+    partie de ce qui distingue les races. Remplacer le fond seul laisse le taux inchangé aux erreurs de mesure près,
+    avec un écart de {_pt(_c["fond"]["ecart"][0])} {_pts(_c["fond"]["ecart"][0])}, de {_pt(_c["fond"]["ecart"][1])}
+    à {_pt(_c["fond"]["ecart"][2])}, mais corrige {_c["fond"]["corrigees"]} erreurs et fait perdre
+    {_c["fond"]["cassees"]} réponses justes. Son effet sur le taux est donc nul en moyenne, et il fait tout de même
+    basculer des réponses une à une, sur des images qui ne ressemblent pas à celles de l'entraînement.
+
+    La carte a aussi ses limites. Elle compte {_g} × {_g} positions espacées de {160 // _g} pixels, et chacune puise
+    largement hors de son propre carré, puisque sur {cartes_g8["n_champ"]} images tirées au hasard la position centrale
+    n'en tire que {_pc(cartes_g8["champ"], 0)} % de son gradient. Une main ou un coussin collé à l'animal tombe donc
+    dans les mêmes positions que lui, et la carte ne peut pas les séparer. Chaque carte est en outre ramenée entre 0 et
+    1 sur son propre maximum, si bien que toute carte montre une zone chaude et que les couleurs ne se comparent pas
+    d'une image à l'autre.
+
+    #### 2
+
+    En partie seulement, et comme un lien plus que comme une cause. Le point le plus chaud
+    tombe hors de l'animal pour {_r["hors"]["erreurs"]} des {_r["erreurs"]["n"]} erreurs,
+    {_pc(_r["hors"]["erreurs"] / max(_r["erreurs"]["n"], 1))} %, contre {_r["hors"]["justes"]} des
+    {_r["justes"]["n"]} réponses justes, {_pc(_r["hors"]["justes"] / max(_r["justes"]["n"], 1))} % (premier
+    graphique de cette étape, à droite). Par rapport à
+    la carte moyenne, les réponses justes placent {_pt(_r["justes"]["ecart"][0])} points de poids sur l'animal et les
+    erreurs {_pt(_r["erreurs"]["ecart"][0])}, soit {_pc(_r["juste_moins_erreur"][0])} points d'écart, de
+    {_pc(_r["juste_moins_erreur"][1])} à {_pc(_r["juste_moins_erreur"][2])} (premier graphique de cette étape). Quand
+    le modèle se trompe, sa carte quitte donc plus souvent l'animal.
+
+    Ce lien ne montre pas que le fond cause ces erreurs. Remplacer le fond corrige {_c["fond_hors"][0]} des
+    {_c["fond_hors"][1]} erreurs dont la carte quitte l'animal et {_c["fond_sur"][0]} des {_c["fond_sur"][1]}
+    autres, des effectifs trop petits pour séparer les deux groupes. Si le fond trompait le modèle là où sa carte le
+    regarde, l'enlever corrigerait nettement plus ces erreurs que les autres, ce que je ne peux pas établir avec si peu
+    d'images.
+
+    La taille de l'animal explique une partie du lien sans le résumer. Les erreurs tombent plus souvent sur les petits
+    animaux, avec {_pc(_petit["taux"][0])} % d'erreurs, de {_pc(_petit["taux"][1])} à {_pc(_petit["taux"][2])}, dans
+    le tiers des images où l'animal est le plus petit contre {_pc(_grand["taux"][0])} %, de {_pc(_grand["taux"][1])}
+    à {_pc(_grand["taux"][2])}, dans le tiers où il est le plus grand, et
+    {_petit["hors_erreurs"]} des {_r["hors"]["erreurs"]} erreurs hors de l'animal sont dans ce premier tiers. Dans ce
+    tiers, la carte quitte encore l'animal pour {_petit["hors_erreurs"]} des {_petit["erreurs"]} erreurs contre
+    {_petit["hors_justes"]} des {_petit["justes"]} réponses justes. Un petit animal laisse plus de place au fond, mais
+    dans ce même tiers, la carte d'une erreur reste plus souvent hors de lui.
+
+    Pour les {_r["paires"]["sur"][1]} autres erreurs, le point le plus chaud reste sur l'animal, et
+    {_r["paires"]["sur"][0]} d'entre elles tombent dans les {len(paires_t7["principales"])} paires de races que
+    l'étape 7 a trouvées les plus confondues, contre {_r["paires"]["hors"][0]} des {_r["paires"]["hors"][1]} erreurs
+    dont la carte quitte l'animal. Ces erreurs vont donc dans le sens d'une confusion entre races proches plutôt que
+    d'un regard posé ailleurs. La grille de cette étape montre {len(_r["grille"])} erreurs dont la carte quitte
+    l'animal, avec la carte de la race prédite et celle de la race réelle.
     """)
     return
 
