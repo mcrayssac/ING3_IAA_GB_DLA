@@ -753,6 +753,252 @@ def _(images_val, mo, nms, ok_todo2, seuil_nms, tp, yolo_coco):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def doublons(boites, scores, verites):
+        """Je compare les boîtes gardées aux personnes annotées et je renvoie les vrais positifs, les doublons (fausses
+        alertes qui recouvrent une personne annotée avec une IoU d'au moins 0,5), les autres fausses alertes et les oublis."""
+        r = evaluer_detections(list(zip(boites, scores)), list(verites))
+        sur_personne = sum(1 for b in boites if any(iou(b, v) >= 0.5 for v in verites))
+        n_doublons = sur_personne - r["tp"]
+        return {"tp": r["tp"], "doublons": n_doublons, "fausses": r["fp"] - n_doublons, "oublis": r["fn"]}
+
+    return (doublons,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    doublons,
+    images_val,
+    intervalle_images,
+    intervalle_part,
+    mo,
+    nms,
+    np,
+    ok_todo2,
+    ok_todo4,
+    tp,
+):
+    # Je mesure le détecteur COCO et la NMS sur les 100 images de validation, avec les appels de la démo.
+    from collections import Counter as _Counter
+
+    tp.bloquer_si(not (ok_todo2 and ok_todo4), mo, "Terminez les TODO 2 et 4 pour mesurer la NMS sur la validation.")
+    _yolo = tp.charger_yolo("yolov8n.pt")
+    _toutes, _demo, _verites, _hauteurs = [], [], [], []
+    for _p in images_val:
+        _r = _yolo.predict(str(_p), conf=0.05, imgsz=416, verbose=False)[0]
+        _toutes.append((_r.boxes.xyxy.numpy().astype(float), _r.boxes.conf.numpy().astype(float),
+                        _r.boxes.cls.numpy().astype(int)))
+        _r = _yolo.predict(str(_p), conf=0.05, iou=0.99, imgsz=416, classes=[0], verbose=False)[0]
+        _demo.append((_r.boxes.xyxy.numpy().astype(float), _r.boxes.conf.numpy().astype(float)))
+        _b, _c = tp.lire_annotations(_p)
+        _verites.append({_k: np.asarray(_b, float)[_c == _k] for _k in (0, 5, 10)})
+        _hauteurs.append(Image.open(_p).size[1])
+
+    _classes = {}
+    for _s in (0.05, 0.25, 0.5):
+        _nb_boites, _nb_images = _Counter(), _Counter()
+        for _b, _sc, _cl in _toutes:
+            _vus = [_yolo.names[int(_k)] for _k in _cl[_sc >= _s]]
+            _nb_boites.update(_vus)
+            _nb_images.update(set(_vus))
+        _classes[_s] = [(_nom, _n, _nb_images[_nom]) for _nom, _n in _nb_boites.most_common()]
+    _trois = [sorted({_yolo.names[int(_k)] for _k in _cl[_sc >= 0.25]}) for _b, _sc, _cl in _toutes[:3]]
+    _couvre = lambda _x, _bs: any(iou(_x, _y) >= 0.5 for _y in _bs)
+    _casques = np.array([(sum(_couvre(_v, _b[_sc >= 0.05]) for _v in _vt[0]), len(_vt[0]))
+                         for (_b, _sc, _cl), _vt in zip(_toutes, _verites)])
+    _comptes = []
+    for (_b, _sc, _cl), _vt in zip(_toutes, _verites):
+        _g = (_cl == 0) & (_sc >= 0.25)
+        _r = evaluer_detections(list(zip(_b[_g], _sc[_g])), list(_vt[5]))
+        _comptes.append((_r["tp"], _r["fp"], _r["fn"]))
+    _comptes = np.array(_comptes)
+    _tp, _fp, _fn = _comptes.sum(0)
+    _tous, _manques, _couvertes = [], [], []
+    for (_b, _sc, _cl), _vt, _h in zip(_toutes, _verites, _hauteurs):
+        _pers = _b[(_cl == 0) & (_sc >= 0.05)]
+        _ok = [_couvre(_v, _pers) for _v in _vt[5]]
+        _couvertes.append((sum(_ok), len(_ok)))
+        _tous += [(_v[3] - _v[1]) / _h for _v in _vt[5]]
+        _manques += [(_v[3] - _v[1]) / _h for _v, _o in zip(_vt[5], _ok) if not _o]
+    _couvertes = np.array(_couvertes)
+    _n_pers = int(_couvertes[:, 1].sum())
+    _chariots = np.array([(sum(_couvre(_v, _b[np.isin(_cl, [2, 6, 7]) & (_sc >= 0.25)]) for _v in _vt[10]), len(_vt[10]))
+                          for (_b, _sc, _cl), _vt in zip(_toutes, _verites)])
+    _avec_ic = lambda _a: (int(_a[:, 0].sum()), int(_a[:, 1].sum()), intervalle_part(_a))
+    coco_s4 = {
+        "classes": _classes, "trois": _trois,
+        "casques": _avec_ic(_casques),
+        "personnes": {"tp": int(_tp), "fp": int(_fp), "fn": int(_fn),
+                      "precision": (_tp / (_tp + _fp), intervalle_images(_comptes, "precision")),
+                      "rappel": (_tp / (_tp + _fn), intervalle_images(_comptes, "rappel"))},
+        "couvertes_005": _avec_ic(_couvertes),
+        "hauteur": {"toutes": float(np.median(_tous)), "manquees": float(np.median(_manques)), "n_manquees": len(_manques)},
+        "chariots": _avec_ic(_chariots),
+    }
+
+    _seuils = [round(0.1 + 0.05 * _k, 2) for _k in range(19)]
+    _par_seuil, _gardes = {}, {}
+    for _t in _seuils:
+        _lignes, _sans = [], 0
+        for _i, ((_b, _sc), _vt) in enumerate(zip(_demo, _verites)):
+            _k = nms(_b, _sc, _t) if len(_b) else []
+            _d = doublons(_b[_k], _sc[_k], _vt[5])
+            _lignes.append((_d["tp"], _d["doublons"] + _d["fausses"], _d["oublis"], _d["doublons"], _d["fausses"], len(_k)))
+            _sans += _d["doublons"] == 0
+            _gardes[_t, _i] = _k
+        _l = np.array(_lignes)
+        _s = _l.sum(0)
+        _par_seuil[_t] = {"tp": int(_s[0]), "doublons": int(_s[3]), "fausses": int(_s[4]), "oublis": int(_s[2]),
+                          "doublons_image": _s[3] / len(_l), "sans_doublon": int(_sans),
+                          "precision": (_s[0] / (_s[0] + _s[1]), intervalle_images(_l, "precision")),
+                          "rappel": (_s[0] / (_s[0] + _s[2]), intervalle_images(_l, "rappel")),
+                          "demo": _lignes[1]}
+    _perdues, _perdus = [], []
+    for _i, ((_b, _sc), _vt, _h) in enumerate(zip(_demo, _verites, _hauteurs)):
+        _n_perdus = 0
+        for _j, _v in enumerate(_vt[5]):
+            if not _couvre(_v, _b[_gardes[1.0, _i]]):
+                continue
+            _seuils_perte = [_t for _t in _seuils if not _couvre(_v, _b[_gardes[_t, _i]])]
+            if _seuils_perte:
+                _n_perdus += 1
+                _voisine = max((iou(_v, _w) for _m, _w in enumerate(_vt[5]) if _m != _j), default=0.0)
+                _perdues.append({"seuil": max(_seuils_perte), "voisine": _voisine, "hauteur": (_v[3] - _v[1]) / _h})
+        _perdus.append((_n_perdus, len(_vt[5])))
+    nms_s4 = {"seuils": _seuils, "par_seuil": _par_seuil, "n_images": len(images_val), "n_personnes": _n_pers,
+              "demo_brutes": len(_demo[1][0]), "demo_personnes": len(_verites[1][5]),
+              "perdus": _avec_ic(np.array(_perdus)), "perdues": _perdues}
+    return coco_s4, nms_s4
+
+
+@app.cell(hide_code=True)
+def _(mo, nms_s4, np, plt):
+    # Je trace la précision, le rappel et les doublons des personnes selon le seuil de la NMS.
+    _x = np.array(nms_s4["seuils"])
+    _ps = [nms_s4["par_seuil"][_t] for _t in nms_s4["seuils"]]
+    _fig, _ax = plt.subplots(figsize=(7.5, 3.4))
+    for _cle, _nom, _couleur in [("precision", "précision", "tab:blue"), ("rappel", "rappel", "tab:green")]:
+        _ax.plot(_x, [100 * _p[_cle][0] for _p in _ps], "o-", color=_couleur, ms=3, label=_nom)
+        _ax.fill_between(_x, [100 * _p[_cle][1][0] for _p in _ps], [100 * _p[_cle][1][1] for _p in _ps],
+                         color=_couleur, alpha=0.15)
+    _ax.set_xlabel("seuil d'IoU de la NMS")
+    _ax.set_ylabel("précision et rappel, personnes (%)")
+    _ax.set_ylim(0, 100)
+    _ax2 = _ax.twinx()
+    _ax2.plot(_x, [_p["doublons_image"] for _p in _ps], "s--", color="tab:red", ms=3, label="doublons par image")
+    _ax2.set_yscale("symlog", linthresh=0.01)
+    _ax2.set_ylabel("doublons par image (échelle log)", color="tab:red")
+    for _v, _texte in [(0.5, "curseur"), (0.7, "Ultralytics")]:
+        _ax.axvline(_v, color="grey", ls=":", lw=1)
+        _ax.text(_v, 3, f" {_texte}", fontsize=8, color="grey")
+    _l1, _n1 = _ax.get_legend_handles_labels()
+    _l2, _n2 = _ax2.get_legend_handles_labels()
+    _ax.legend(_l1 + _l2, _n1 + _n2, fontsize=8, loc="center left")
+    _ax.set_title(f"Personnes des {nms_s4['n_images']} images de validation selon le seuil de la NMS", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        "Les boîtes viennent du même appel que la démo (score au moins 0,05, NMS d'Ultralytics à 0,99, classe personne), "
+        "puis de ma NMS à chaque valeur du curseur. Un doublon est une boîte gardée qui n'est pas un vrai positif mais "
+        "recouvre une personne annotée avec une IoU d'au moins 0,5. Les bandes donnent l'intervalle à 95 % obtenu en "
+        "tirant les images avec remise.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(coco_s4, mo, nms_s4):
+    # J'insère dans ma réponse les chiffres du détecteur COCO et de ma NMS sur la validation.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _ic = lambda ic, d=1: f"{_pc(ic[0], d)} à {_pc(ic[1], d)} %"
+    _part = lambda t: f"{_pc(t[0] / t[1])} % ({_ic(t[2])})"
+    _code = lambda noms: ", ".join(f"`{_nom}`" for _nom in noms[:-1]) + f" et `{noms[-1]}`"
+    _c, _s = coco_s4, nms_s4["par_seuil"]
+    _trois = sorted({_nom for _liste in _c["trois"] for _nom in _liste})
+    _tete = [_nom for _nom, _, _ in _c["classes"][0.05][:3]]
+    _p, _r = _c["personnes"]["precision"], _c["personnes"]["rappel"]
+    _demo_doublon = min(_t for _t in nms_s4["seuils"] if _s[_t]["demo"][3] > 0)
+    _perdues = sorted(nms_s4["perdues"], key=lambda _q: -_q["seuil"])
+    _premiere, _autres = _perdues[0], _perdues[1:]
+    _voisines = [_q["voisine"] for _q in _autres if _q["voisine"] > 0]
+    _rap = sorted({round(_s[_t]["rappel"][0], 3) for _t in nms_s4["seuils"] if _t >= 0.3})
+    mo.md(f"""
+    **Questions de l'étape 4, posées dans son texte**
+
+    1. Quelles classes COCO apparaissent quand le seuil varie, et l'une d'elles pourrait-elle servir à repérer un casque ?
+    2. Avec ma NMS, à partir de quand des doublons réapparaissent-ils, et quand une vraie personne disparaît-elle ?
+
+    **Ma réponse :**
+
+    #### 1
+
+    Quand le seuil passe de 0,05 à 0,5, le nombre de classes COCO présentes sur les {nms_s4["n_images"]} images de
+    validation tombe de {len(_c["classes"][0.05])} à {len(_c["classes"][0.5])}, menées par {_code(_tete)}, et aucune
+    ne repère un casque. COCO n'a pas de classe casque, et ses boîtes de toutes classes ne recouvrent que
+    {_c["casques"][0]} des {_c["casques"][1]} casques au seuil de 0,05, soit {_part(_c["casques"])}.
+
+    Sur les trois images de la démo, le détecteur voit {_code(_trois)} à 0,25, alors que les {nms_s4["n_images"]}
+    images font apparaître {len(_c["classes"][0.25])} classes à ce seuil.
+
+    `person` ne repère pas le casque, mais elle peut servir de premier étage. À 0,25, elle retrouve {_pc(_r[0])} %
+    ({_ic(_r[1])}) des personnes annotées avec une précision de {_pc(_p[0])} % ({_ic(_p[1])}). Même à 0,05, ses boîtes
+    ne couvrent que {_part(_c["couvertes_005"])} des personnes, et les {_c["hauteur"]["n_manquees"]} qui restent
+    manquées mesurent {_pc(_c["hauteur"]["manquees"])} % de la hauteur de l'image en médiane, contre
+    {_pc(_c["hauteur"]["toutes"])} % pour toutes. Un détecteur de casque pourrait chercher dans le haut de ces boîtes,
+    mais il raterait les ouvriers éloignés.
+
+    À 0,25, `car`, `truck` et `train` recouvrent aussi {_c["chariots"][0]} des {_c["chariots"][1]} chariots élévateurs,
+    soit {_part(_c["chariots"])}, la seule classe du jeu proche d'une classe de COCO, puisque le détecteur prend le chariot
+    pour un véhicule.
+
+    #### 2
+
+    Sur les {nms_s4["n_images"]} images de validation, les doublons restent rares jusqu'à 0,5, avec
+    {_n(_s[0.5]["doublons_image"], 2)} doublon par image, puis montent à partir de 0,55, avec
+    {_n(_s[0.55]["doublons_image"], 2)} doublon par image, {_n(_s[0.7]["doublons_image"], 2)} au seuil de 0,7 et
+    {_n(_s[0.9]["doublons_image"], 2)} au seuil de 0,9 (graphique de cette étape). Un seuil haut garde en effet les
+    boîtes en double, qui comptent comme de fausses alertes sans retrouver personne de plus.
+
+    Une vraie personne se perd dès {_n(_premiere["seuil"], 2)}, donc aussi au 0,5 du curseur. Elle est petite,
+    {_pc(_premiere["hauteur"])} % de la hauteur de l'image, et son IoU avec la personne annotée la plus proche vaut
+    {_n(_premiere["voisine"], 2)}. Les {len(_autres)} autres pertes n'arrivent qu'à {_n(max(_q["seuil"] for _q in _autres), 2)}
+    ou moins, et {len(_voisines)} d'entre elles chevauchent une autre personne annotée (IoU de {_n(min(_voisines), 2)} à
+    {_n(max(_voisines), 2)}). Quand deux ouvriers se tiennent côte à côte, leurs boîtes se recouvrent, et un seuil bas
+    efface la moins sûre des deux. En tout, {nms_s4["perdus"][0]} des {nms_s4["perdus"][1]} personnes, soit
+    {_part(nms_s4["perdus"])}, se perdent à 0,1.
+
+    Sur l'image de la démo, aucun des {nms_s4["demo_personnes"]} ouvriers ne disparaît entre 0,1 et 1, et le premier
+    doublon apparaît à {_n(_demo_doublon, 2)}. À 0,5, ses {_s[0.5]["demo"][5]} boîtes ne contiennent aucun doublon mais
+    {_s[0.5]["demo"][4]} fausses alertes. Ses {nms_s4["demo_brutes"]} boîtes « avant NMS » ne sont pas pour autant les
+    sorties brutes du réseau, puisque le détecteur en a déjà écarté une partie avec sa propre NMS à 0,99 et son seuil de
+    score à 0,05.
+
+    Monter le seuil coûte donc surtout de la précision. Entre 0,3 et 0,9, elle tombe de
+    {_pc(_s[0.3]["precision"][0])} % ({_ic(_s[0.3]["precision"][1])}) à {_pc(_s[0.9]["precision"][0])} %
+    ({_ic(_s[0.9]["precision"][1])}), alors que le rappel reste entre {_pc(_rap[0])} et {_pc(_rap[-1])} %. À 0,95,
+    encore {_s[0.95]["sans_doublon"]} des {nms_s4["n_images"]} images n'ont aucun doublon, si bien que l'image de la
+    démo ne suffit pas à choisir le seuil.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     ## Étape 5 — Baseline classique : détecter les casques par la couleur
 
     Sur ces images, les casques sont de toutes les couleurs : blancs surtout, mais aussi jaunes, bleus, rouges,
@@ -780,8 +1026,8 @@ def _(mo):
 def _(cv2, np):
     def boites_depuis_masque(masque, aire_min):
         """Une boîte [x1, y1, x2, y2] par composante connexe d'au moins aire_min pixels."""
-        # TODO 3
-        raise NotImplementedError("À compléter")
+        n, _, stats, _ = cv2.connectedComponentsWithStats(masque.astype(np.uint8))
+        return [[int(x), int(y), int(x + w), int(y + h)] for x, y, w, h, aire in stats[1:n] if aire >= aire_min]
     return (boites_depuis_masque,)
 
 
@@ -816,8 +1062,22 @@ def _(mo):
 @app.function
 def evaluer_detections(predictions, verites, seuil_iou=0.5):
     """predictions : liste de (boite, score) ; verites : liste de boîtes. Renvoie tp, fp, fn, precision, rappel."""
-    # TODO 4
-    raise NotImplementedError("À compléter")
+    libres = list(range(len(verites)))
+    vp, fp = 0, 0
+    for boite, _ in sorted(predictions, key=lambda p: -p[1]):
+        meilleure, choisie = -1.0, None
+        for j in libres:
+            v = iou(boite, verites[j])
+            if v > meilleure:
+                meilleure, choisie = v, j
+        if choisie is not None and meilleure >= seuil_iou:
+            vp += 1
+            libres.remove(choisie)
+        else:
+            fp += 1
+    fn = len(libres)
+    return {"tp": vp, "fp": fp, "fn": fn,
+            "precision": vp / (vp + fp) if vp + fp else 0.0, "rappel": vp / (vp + fn) if vp + fn else 0.0}
 
 
 @app.cell(hide_code=True)
@@ -947,6 +1207,353 @@ def _(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(cv2, np):
+    def etape_casque(image, casques, masque, detections, reglages):
+        """Pour chaque casque annoté, je renvoie l'étape de la baseline où il se perd, en testant les étapes dans l'ordre.
+        Il est « trouvé » si une détection le recouvre avec une IoU d'au moins 0,5, perdu à la « couleur » si moins d'un
+        cinquième de sa boîte est dans la plage de couleur, à l'« ouverture » si aucune région du masque nettoyé ne touche
+        sa boîte, à l'« aire » si sa plus grande région compte moins de pixels que l'aire minimale, à la « forme » si elle
+        échoue aux règles de forme, et à la « localisation » sinon. Je renvoie aussi la part de sa boîte que couvre cette région."""
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        bas = np.array([reglages["teinte"][0], reglages["sat"], reglages["val"]], np.uint8)
+        haut = np.array([reglages["teinte"][1], 255, 255], np.uint8)
+        brut = cv2.inRange(hsv, bas, haut) > 0
+        _, etiquettes, stats, _ = cv2.connectedComponentsWithStats(masque.astype(np.uint8))
+        hauteur, largeur = masque.shape
+        sorties = []
+        for c in casques:
+            x1, y1 = max(0, int(np.floor(c[0]))), max(0, int(np.floor(c[1])))
+            x2, y2 = min(largeur, int(np.ceil(c[2]))), min(hauteur, int(np.ceil(c[3])))
+            aire_boite = max(1, (x2 - x1) * (y2 - y1))
+            ids, nombres = np.unique(etiquettes[y1:y2, x1:x2], return_counts=True)
+            nombres, ids = nombres[ids > 0], ids[ids > 0]
+            region = stats[ids[nombres.argmax()]] if len(ids) else None
+            part = region[4] / aire_boite if region is not None else 0.0
+            if any(iou(b, c) >= 0.5 for b, _ in detections):
+                etape = "trouvé"
+            elif brut[y1:y2, x1:x2].mean() < 0.2:
+                etape = "couleur"
+            elif region is None:
+                etape = "ouverture"
+            elif region[4] < reglages["aire"]:
+                etape = "aire"
+            elif not (0.6 < region[2] / max(1, region[3]) < 2.2 and region[2] * region[3] < 0.03 * hauteur * largeur):
+                etape = "forme"
+            else:
+                etape = "localisation"
+            sorties.append((etape, float(part)))
+        return sorties
+
+    return (etape_casque,)
+
+
+@app.cell(hide_code=True)
+def _(cv2, np):
+    def couleur_casque(image, boite):
+        """Je nomme la couleur d'une boîte de casque. Elle est colorée si au moins 40 % de ses pixels ont une saturation
+        et une valeur d'au moins 80, et je lui donne alors la teinte la plus fréquente par tranches de 5. Sinon, elle est
+        « blanc ou gris » si sa valeur moyenne atteint 110, et « sombre » sinon."""
+        x1, y1 = max(0, int(np.floor(boite[0]))), max(0, int(np.floor(boite[1])))
+        x2, y2 = min(image.shape[1], int(np.ceil(boite[2]))), min(image.shape[0], int(np.ceil(boite[3])))
+        hsv = cv2.cvtColor(np.ascontiguousarray(image[y1:y2, x1:x2]), cv2.COLOR_RGB2HSV).reshape(-1, 3).astype(int)
+        coloree = (hsv[:, 1] >= 80) & (hsv[:, 2] >= 80)
+        if coloree.mean() < 0.4:
+            return "blanc ou gris" if hsv[:, 2].mean() >= 110 else "sombre"
+        h = int(np.bincount(hsv[coloree, 0] // 5).argmax()) * 5 + 2
+        if h < 8 or h >= 165:
+            return "rouge"
+        for limite, nom in [(20, "orange"), (35, "jaune"), (85, "vert"), (130, "bleu")]:
+            if h < limite:
+                return nom
+        return "autre"
+
+    return (couleur_casque,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def part_dans(boite, cadre):
+        """Je renvoie la part de l'aire de la boîte qui tombe dans le cadre."""
+        inter = max(0.0, min(boite[2], cadre[2]) - max(boite[0], cadre[0])) * max(0.0, min(boite[3], cadre[3]) - max(boite[1], cadre[1]))
+        aire = (boite[2] - boite[0]) * (boite[3] - boite[1])
+        return inter / aire if aire > 0 else 0.0
+
+    return (part_dans,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    # Je note ce que montrent les fausses détections qu'aucune annotation ne décrit, après avoir regardé leur image.
+    noms_vus = {
+        ("source-1c8626623e2e2e48edca6fc399cd4823.jpg", (357, 256, 432, 294)): "terre ensoleillée",
+        ("source-7b3c67476e2c7d60e7de960c902aaf5b.jpg", (230, 0, 285, 29)): "coffrage en bois ensoleillé",
+        ("source-7b3c67476e2c7d60e7de960c902aaf5b.jpg", (87, 52, 125, 97)): "coffrage en bois ensoleillé",
+        ("source-7b3c67476e2c7d60e7de960c902aaf5b.jpg", (424, 108, 512, 156)): "coffrage en bois ensoleillé",
+        ("source-7b3c67476e2c7d60e7de960c902aaf5b.jpg", (542, 146, 598, 189)): "coffrage en bois ensoleillé",
+        ("source-7b3c67476e2c7d60e7de960c902aaf5b.jpg", (570, 250, 598, 293)): "coffrage en bois ensoleillé",
+        ("source-efc23273c04e007083114c0f217335f0.jpg", (485, 35, 548, 68)): "benne jaune",
+        ("ultralytics-ppe-nov2026-118.jpg", (266, 68, 325, 140)): "pelleteuse jaune",
+        ("ultralytics-ppe-nov2026-118.jpg", (292, 143, 353, 174)): "pelleteuse jaune",
+        ("ultralytics-ppe-nov2026-186.jpg", (6, 415, 125, 482)): "béton ensoleillé",
+    }
+    return (noms_vus,)
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    couleur_casque,
+    detecter_casques_couleur,
+    etape_casque,
+    famille,
+    hsv_aire,
+    hsv_sat,
+    hsv_teinte,
+    hsv_val,
+    images_val,
+    intervalle_images,
+    intervalle_part,
+    mo,
+    noms_vus,
+    np,
+    part_dans,
+    score_baseline,
+    tp,
+):
+    # Je décompose les erreurs de la baseline sur les 100 images de validation, casque par casque.
+    from scipy.stats import fisher_exact as _fisher
+
+    tp.bloquer_si(score_baseline is None, mo, "Cliquez d'abord sur le bouton qui évalue la baseline sur la validation.")
+    _reglages = {"teinte": hsv_teinte.value, "sat": hsv_sat.value, "val": hsv_val.value, "aire": hsv_aire.value}
+    _comptes, _casques, _fausses, _vides = [], [], [], 0
+    for _i, _p in enumerate(images_val):
+        _img = tp.lire_image_rgb(_p, cote_max=640)
+        _masque, _preds = detecter_casques_couleur(_img)
+        _vb, _vc = tp.lire_annotations(_p)
+        _vb = np.asarray(_vb, float) * (_img.shape[1] / Image.open(_p).size[0])
+        _h = list(_vb[_vc == 0])
+        _r = evaluer_detections(_preds, _h)
+        _comptes.append((_r["tp"], _r["fp"], _r["fn"]))
+        _vides += len(_preds) == 0
+        for _c, (_etape, _part) in zip(_h, etape_casque(_img, _h, _masque, _preds, _reglages)):
+            _casques.append({"image": _i, "famille": famille(_p), "etape": _etape, "part": _part,
+                             "couleur": couleur_casque(_img, _c), "aire": (_c[2] - _c[0]) * (_c[3] - _c[1])})
+        for _b, _ in _preds:
+            if any(iou(_b, _c) >= 0.5 for _c in _h):
+                continue
+            _dans = [(float((_o[2] - _o[0]) * (_o[3] - _o[1])), tp.PPE_CLASSES[int(_k)]) for _o, _k in zip(_vb, _vc)
+                     if _k != 0 and part_dans(_b, _o) >= 0.5]
+            _categorie = min(_dans)[1] if _dans else "non annoté"
+            _cle = (_p.name, tuple(int(_v) for _v in _b))
+            _vu = noms_vus.get(_cle, "non classé") if _categorie in ("non annoté", "Person") else None
+            _fausses.append({"image": _i, "chemin": _p, "boite": [int(_v) for _v in _b], "categorie": _categorie,
+                             "vu": _vu, "dans_casque": max((part_dans(_b, _c) for _c in _h), default=0.0)})
+    _comptes = np.array(_comptes)
+    _tp, _fp, _fn = (int(_v) for _v in _comptes.sum(0))
+    _avec = [_i for _i in range(len(images_val)) if _comptes[_i, 0] + _comptes[_i, 2] > 0]
+    _n = len(_casques)
+    _etapes = {_e: sum(_c["etape"] == _e for _c in _casques) for _e in ("trouvé", "couleur", "ouverture", "aire", "forme", "localisation")}
+    _couleurs = {}
+    for _c in _casques:
+        _couleurs.setdefault(_c["couleur"], [0, 0])
+        _couleurs[_c["couleur"]][0] += _c["etape"] == "trouvé"
+        _couleurs[_c["couleur"]][1] += 1
+    _tailles = {}
+    for _nom, _bas, _haut in [("moins de 900", 0, 900), ("900 à 2 500", 900, 2500), ("2 500 à 10 000", 2500, 10000), ("10 000 et plus", 10000, np.inf)]:
+        _dedans = [_c for _c in _casques if _bas <= _c["aire"] < _haut]
+        _tailles[_nom] = (sum(_c["etape"] == "trouvé" for _c in _dedans), len(_dedans))
+    _part_images = lambda _test: np.array([(sum(_test(_c) for _c in _casques if _c["image"] == _i),
+                                             sum(1 for _c in _casques if _c["image"] == _i)) for _i in range(len(images_val))])
+    _avec_ic = lambda _a: (int(_a[:, 0].sum()), int(_a[:, 1].sum()), intervalle_part(_a))
+    _moitie = _reglages["aire"] / 2
+    _parts = np.array([_c["part"] for _c in _casques if _c["etape"] not in ("couleur", "ouverture")])
+    _tirages = np.random.default_rng(0).integers(0, len(_parts), (2000, len(_parts)))
+    _med = np.median(_parts[_tirages], 1)
+    _trouves = _part_images(lambda _c: _c["etape"] == "trouvé")
+    _familles = {_f: _avec_ic(_trouves[[famille(_p) == _f for _p in images_val]]) for _f in ("plan large", "plan rapproché")}
+    _table = [[_familles[_f][0], _familles[_f][1] - _familles[_f][0]] for _f in ("plan large", "plan rapproché")]
+    _categories = {}
+    for _x in _fausses:
+        _cle = _x["vu"] or _x["categorie"]
+        _categories[_cle] = _categories.get(_cle, 0) + 1
+    _par_image = {}
+    for _x in _fausses:
+        _par_image[_x["image"]] = _par_image.get(_x["image"], 0) + 1
+    baseline_s5 = {
+        "tp": _tp, "fp": _fp, "fn": _fn, "n_casques": _n,
+        "precision": (_tp / max(1, _tp + _fp), intervalle_images(_comptes, "precision")),
+        "rappel": (_tp / max(1, _tp + _fn), intervalle_images(_comptes, "rappel")),
+        "f1": 2 * _tp / max(1, 2 * _tp + _fp + _fn),
+        "image_53": tuple(int(_v) for _v in _comptes[min(53, len(images_val) - 1)]),
+        "avec_casque": len(_avec), "parfaites": sum(_comptes[_i, 1] == 0 and _comptes[_i, 2] == 0 for _i in _avec),
+        "sans_detection": _vides, "n_images": len(images_val),
+        "etapes": {_e: _avec_ic(_part_images(lambda _c, _e=_e: _c["etape"] == _e)) for _e in _etapes},
+        "couleurs": {_c: (_v[0], _v[1]) for _c, _v in sorted(_couleurs.items(), key=lambda _z: -_z[1][1])},
+        "tailles": _tailles, "moitie": _moitie, "sous_moitie": _avec_ic(_part_images(lambda _c: _c["aire"] < _moitie)),
+        "region": len(_parts),
+        "aire_equivalente": _reglages["aire"] / float(np.median(_parts)),
+        "aire_equivalente_ic": (_reglages["aire"] / float(np.percentile(_med, 97.5)), _reglages["aire"] / float(np.percentile(_med, 2.5))),
+        "familles": _familles, "fisher": float(_fisher(_table)[1]),
+        "part_casques_large": sum(_c["famille"] == "plan large" for _c in _casques) / _n,
+        "fausses": _fausses, "categories": _categories, "fausses_images": len(_par_image),
+        "fausses_max_image": sorted(_par_image.values(), reverse=True)[:2],
+        "reglages": _reglages,
+    }
+    return (baseline_s5,)
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    centre_dans,
+    detecter_casques_couleur,
+    hsv_aire,
+    images_train,
+    images_val,
+    intervalle_exact,
+    intervalle_images,
+    intervalle_part,
+    mo,
+    np,
+    score_baseline,
+    tp,
+):
+    # Je mesure si la baseline peut signaler l'absence de casque, directement ou par déduction.
+    tp.bloquer_si(score_baseline is None, mo, "Cliquez d'abord sur le bouton qui évalue la baseline sur la validation.")
+    _total, _sur_tete = 0, 0
+    _detections_val, _annotations_val = [], []
+    for _chemins in (images_train, images_val):
+        for _p in _chemins:
+            _img = tp.lire_image_rgb(_p, cote_max=640)
+            _, _preds = detecter_casques_couleur(_img)
+            _vb, _vc = tp.lire_annotations(_p)
+            _vb = np.asarray(_vb, float) * (_img.shape[1] / Image.open(_p).size[0])
+            _tetes = _vb[_vc == 6]
+            _total += len(_preds)
+            _sur_tete += sum(any(iou(_b, _t) >= 0.5 for _t in _tetes) for _b, _ in _preds)
+            if _chemins is images_val:
+                _detections_val.append([_b for _b, _ in _preds])
+                _annotations_val.append((_vb, _vc))
+    _l, _h, _petites = [], [], []
+    for _vb, _vc in _annotations_val:
+        _tetes = _vb[_vc == 6]
+        _l += [_t[2] - _t[0] for _t in _tetes]
+        _h += [_t[3] - _t[1] for _t in _tetes]
+        _petites.append((sum((_t[2] - _t[0]) * (_t[3] - _t[1]) < hsv_aire.value for _t in _tetes), len(_tetes)))
+    _petites = np.array(_petites)
+
+    def _regle(_annotes):
+        _lignes, _personnes, _vraies, _alertes = [], [], 0, 0
+        for _dets, (_vb, _vc) in zip(_detections_val, _annotations_val):
+            _casques = list(_vb[_vc == 0]) if _annotes else _dets
+            _vp = _fp = _fn = 0
+            for _pb in _vb[_vc == 5]:
+                _alerte = not any(centre_dans(_b, _pb, 1 / 3) for _b in _casques)
+                _vraie = any(centre_dans(_t, _pb, 1 / 3) for _t in _vb[_vc == 6])
+                _vp += _alerte and _vraie
+                _fp += _alerte and not _vraie
+                _fn += _vraie and not _alerte
+                _vraies += _vraie
+                _alertes += _alerte
+            _lignes.append((_vp, _fp, _fn))
+            _personnes.append((sum(any(centre_dans(_t, _pb, 1 / 3) for _t in _vb[_vc == 6]) for _pb in _vb[_vc == 5]),
+                               int((_vc == 5).sum())))
+        _lignes = np.array(_lignes)
+        _s = _lignes.sum(0)
+        _personnes = np.array(_personnes)
+        return {"alertes": _alertes, "personnes": int(_personnes[:, 1].sum()), "vraies": _vraies,
+                "prevalence": intervalle_part(_personnes),
+                "precision": (_s[0] / max(1, _s[0] + _s[1]), intervalle_images(_lignes, "precision")),
+                "rappel": (_s[0] / max(1, _s[0] + _s[2]), intervalle_images(_lignes, "rappel"))}
+
+    _avec_baseline, _avec_annotes = _regle(False), _regle(True)
+    _images_nh = [(_vc == 6).any() for _vb, _vc in _annotations_val]
+    absence_s5 = {
+        "detections": _total, "sur_tete": (_sur_tete, intervalle_exact(_sur_tete, _total)),
+        "tetes_val": (len(_l), float(np.median(_l)), float(np.median(_h))),
+        "sous_aire": (int(_petites[:, 0].sum()), intervalle_part(_petites)),
+        "baseline": _avec_baseline, "annotes": _avec_annotes,
+        "prevalence": (_avec_baseline["vraies"], _avec_baseline["personnes"], _avec_baseline["prevalence"]),
+        "images_nh": sum(_images_nh),
+        "images_nh_casque": sum(_n and (_vc == 0).any() for _n, (_vb, _vc) in zip(_images_nh, _annotations_val)),
+    }
+    return (absence_s5,)
+
+
+@app.cell(hide_code=True)
+def _(baseline_s5, mo, plt):
+    # Je trace l'étape où chaque casque de la validation se perd, puis les casques trouvés par couleur.
+    _etapes = [("trouvé", "tab:green"), ("couleur", "tab:red"), ("ouverture", "tab:orange"), ("aire", "tab:purple"),
+               ("forme", "tab:brown"), ("localisation", "tab:grey")]
+    _n = baseline_s5["n_casques"]
+    _fig, (_ax, _ax2) = plt.subplots(2, 1, figsize=(8, 4.4), gridspec_kw={"height_ratios": [1, 2.2]})
+    _gauche = 0
+    for _e, _couleur in _etapes:
+        _k = baseline_s5["etapes"][_e][0]
+        if _k:
+            _ax.barh(0, _k, left=_gauche, color=_couleur, label=f"{_e} ({_k})")
+            _gauche += _k
+    _ax.set_xlim(0, _n)
+    _ax.set_yticks([])
+    _ax.set_xlabel(f"casques annotés de la validation (sur {_n})")
+    _ax.legend(fontsize=7, ncol=6, loc="upper center", bbox_to_anchor=(0.5, -0.45))
+    _ax.set_title("Où la baseline perd les casques de la validation, puis les casques trouvés par couleur", fontsize=10)
+    _noms = list(baseline_s5["couleurs"])
+    _trouves = [baseline_s5["couleurs"][_c][0] for _c in _noms]
+    _totaux = [baseline_s5["couleurs"][_c][1] for _c in _noms]
+    _ax2.barh(_noms, _trouves, color="tab:green", label="trouvés")
+    _ax2.barh(_noms, [_t - _f for _t, _f in zip(_totaux, _trouves)], left=_trouves, color="lightgrey", label="manqués")
+    _ax2.invert_yaxis()
+    _ax2.set_xlabel("casques")
+    _ax2.legend(fontsize=8, loc="lower right")
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        "Je teste les étapes dans l'ordre pour chaque casque, si bien qu'un casque n'est compté qu'à la première règle qui "
+        "le perd. Je nomme sa couleur d'après sa boîte, colorée si au moins 40 % de ses pixels ont une saturation et une "
+        "valeur d'au moins 80, et alors par sa teinte la plus fréquente, sinon blanche ou grise si elle est claire et "
+        "sombre si elle ne l'est pas.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(baseline_s5, mo, noms_vus, tp):
+    # Je montre chaque fausse détection de la baseline dans son contexte, avec ce qu'elle recouvre.
+    mo.stop(dict(baseline_s5["reglages"], teinte=list(baseline_s5["reglages"]["teinte"]))
+            != {"teinte": [15, 30], "sat": 100, "val": 175, "aire": 900},
+            mo.callout(mo.md("Les noms de cette grille valent pour les réglages par défaut. Remettez-les et recliquez."), kind="warn"))
+    _images, _titres = [], []
+    for _x in baseline_s5["fausses"]:
+        _img = tp.lire_image_rgb(_x["chemin"], cote_max=640)
+        _x1, _y1, _x2, _y2 = _x["boite"]
+        _a, _b = max(0, _y1 - 20), max(0, _x1 - 20)
+        _morceau = tp.dessiner_boites(_img[_a:_y2 + 20, _b:_x2 + 20].copy(), [[_x1 - _b, _y1 - _a, _x2 - _b, _y2 - _a]],
+                                      epaisseur=2)
+        _images.append(_morceau)
+        _titres.append(f"image {_x['image']}, {_x['vu'] or _x['categorie']}")
+    mo.vstack([tp.grille(_images, _titres, n_col=6, taille=2.3), mo.md(
+        "Chaque morceau garde 20 pixels autour de la fausse détection. Son nom vient de l'annotation qui la contient, "
+        f"sauf pour les {len(noms_vus)} qui ne sont dans aucune annotation ou seulement dans le grand cadre d'une personne, que je "
+        "nomme après avoir regardé l'image.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Questions**
 
     1. Quels types d'erreurs fait la baseline (regardez l'image d'exemple) ? Sur quels objets se trompe-t-elle ?
@@ -955,13 +1562,82 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(absence_s5, baseline_s5, mo):
+    # J'insère dans mes réponses les chiffres de la baseline sur la validation.
+    mo.stop(dict(baseline_s5["reglages"], teinte=list(baseline_s5["reglages"]["teinte"]))
+            != {"teinte": [15, 30], "sat": 100, "val": 175, "aire": 900},
+            mo.callout(mo.md("Ma réponse décrit les réglages par défaut de la baseline. Remettez-les et recliquez."), kind="warn"))
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _ic = lambda ic, d=1: f"{_pc(ic[0], d)} à {_pc(ic[1], d)} %"
+    _e = lambda v: f"{int(round(v)):,}".replace(",", " ")
+    _part = lambda t: f"{_pc(t[0] / t[1])} % ({_ic(t[2])})"
+    _b, _a = baseline_s5, absence_s5
+    _cat = _b["categories"]
+    _surfaces = sum(_v for _k, _v in _cat.items() if _k.endswith("ensoleillée") or _k.endswith("ensoleillé"))
+    _blanc = _b["couleurs"]["blanc ou gris"]
+    _large, _proche = _b["familles"]["plan large"], _b["familles"]["plan rapproché"]
+    _bonne = _b["n_casques"] - _b["etapes"]["couleur"][0]
+    _taille = _b["etapes"]["ouverture"][0] + _b["etapes"]["aire"][0]
+    _contact = max(_x["dans_casque"] for _x in _b["fausses"])
+    _bl, _an = _a["baseline"], _a["annotes"]
+    _aire = _b["reglages"]["aire"]
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
+    #### 1
+
+    Surtout des casques manqués. Sur les {_b["n_casques"]} casques de la validation, la baseline en trouve {_b["tp"]} et
+    en manque {_b["fn"]}, pour {_b["fp"]} fausses détections, soit un rappel de {_pc(_b["rappel"][0])} %
+    ({_ic(_b["rappel"][1])}) et une précision de {_pc(_b["precision"][0])} % ({_ic(_b["precision"][1])}). L'image
+    d'exemple est un cas idéal, puisque la baseline y trouve les {_b["image_53"][0]} casques sans fausse détection, alors
+    que {_b["parfaites"]} seulement des {_b["avec_casque"]} images à casque sont aussi réussies et que
+    {_b["sans_detection"]} des {_b["n_images"]} images n'ont aucune détection.
+
+    La couleur en perd le plus. Pour {_part(_b["etapes"]["couleur"])} des casques, moins d'un cinquième de la boîte a la
+    couleur visée, et seuls des casques jaunes ou orange sont trouvés. Les casques blancs ou gris, {_blanc[1]} sur
+    {_b["n_casques"]}, et les bleus, rouges et verts ne le sont jamais (graphique de cette étape).
+
+    La taille est une seconde cause, qui recoupe la première. Parmi les {_bonne} casques qui ont assez de la couleur
+    visée, {_taille} se perdent à l'ouverture ou à l'aire minimale, qui compte des pixels colorés et dont les
+    {_e(_aire)} pixels valent une boîte de casque d'environ {_e(round(_b["aire_equivalente"], -2))} pixels (entre
+    {_e(round(_b["aire_equivalente_ic"][0], -2))} et {_e(round(_b["aire_equivalente_ic"][1], -2))}). Toutes couleurs
+    confondues, près de la moitié des casques, {_part(_b["sous_moitie"])}, ont une boîte de moins de
+    {_e(_b["moitie"])} pixels, qu'aucune détection de {_e(_aire)} pixels ne peut recouvrir avec une IoU de 0,5. La
+    baseline trouve {_large[0]} casques sur {_large[1]} dans les plans larges, soit {_part(_large)}, et {_proche[0]} sur
+    {_proche[1]} dans les plans rapprochés, soit {_part(_proche)}, un écart que ces effectifs ne permettent pas
+    d'établir (test exact de Fisher, p = {_n(_b["fisher"], 3)}).
+
+    Parmi les {_b["fp"]} fausses détections, {_cat.get("vest", 0)} sont des gilets haute visibilité de la même couleur
+    vive, {_cat.get("pelleteuse jaune", 0)} tombent sur une pelleteuse jaune, {_cat.get("benne jaune", 0)} sur une
+    benne, {_cat.get("forklift", 0)} sur un chariot élévateur et {_surfaces} sur de la terre, du bois ou du béton au
+    soleil. Elles se regroupent sur {_b["fausses_images"]} images, dont {_b["fausses_max_image"][0]} sur une seule et
+    {_b["fausses_max_image"][1]} sur une autre (seconde grille de cette étape). Aucune ne se pose sur un casque, puisque
+    la plus grande part d'une fausse détection qui tombe dans une boîte de casque vaut {_pc(_contact, 2)} % de sa
+    surface, si bien que la baseline ne fait aucune erreur de placement.
+
+    #### 2
+
+    Non. Une règle de couleur signale ce qui est présent, alors qu'une absence se voit à une tête nue, de la couleur de
+    la peau ou des cheveux. Aucune des {_a["detections"]} détections de la baseline sur les images d'entraînement et de
+    validation ne recouvre une boîte `no_helmet` avec une IoU de 0,5, si bien que la part réelle de telles détections
+    reste sous {_pc(_a["sur_tete"][1][1])} % avec 95 % de confiance.
+
+    Les têtes nues sont aussi petites. Sur la validation, elles mesurent {_e(_a["tetes_val"][1])} × {_e(_a["tetes_val"][2])}
+    pixels en médiane, et {_pc(_a["sous_aire"][0] / _a["tetes_val"][0])} % d'entre elles ({_ic(_a["sous_aire"][1])})
+    font moins de {_e(_aire)} pixels, l'aire minimale de la baseline.
+
+    Déduire l'absence d'un casque non trouvé ne marche pas non plus. Si j'alerte pour chaque personne annotée dont le
+    tiers haut ne contient aucun casque de la baseline, j'obtiens {_bl["alertes"]} alertes pour {_bl["personnes"]}
+    personnes, avec une précision de {_pc(_bl["precision"][0])} % ({_ic(_bl["precision"][1])}), un intervalle qui
+    contient les {_pc(_a["prevalence"][0] / _a["prevalence"][1])} % ({_ic(_a["prevalence"][2])}) de personnes sans
+    casque. Avec les casques annotés à la place, la précision monterait à {_pc(_an["precision"][0])} %
+    ({_ic(_an["precision"][1])}).
+
+    Détecter une absence demande donc de trouver chaque personne, sa tête et un casque de n'importe quelle couleur, et de
+    décider personne par personne, puisque {_a["images_nh_casque"]} des {_a["images_nh"]} images avec une tête nue
+    contiennent aussi un casque.
     """)
     return
 
