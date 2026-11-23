@@ -1740,6 +1740,255 @@ def _(mo, resultats_val, tp):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(tp):
+    def stats_validation(modele, config, taille):
+        """Je relance la validation de l'enseignant sur la partie val à la résolution taille, en copiant à la fin de
+        chaque lot les statistiques par image de la bibliothèque. Je renvoie les résultats de la validation et ces
+        statistiques, une liste par clé avec une entrée par image, et le chemin de chaque image sous « fichiers »,
+        dans l'ordre du chargeur."""
+        copie = {}
+
+        def fin_de_lot(validateur):
+            copie.update({cle: list(valeurs) for cle, valeurs in validateur.metrics.stats.items()})
+            copie["fichiers"] = list(validateur.dataloader.dataset.im_files)  # ordre du chargeur, non trié
+
+        modele.add_callback("on_val_batch_end", fin_de_lot)
+        try:
+            resultats = modele.val(data=str(config), split="val", imgsz=taille, batch=16, workers=0, plots=False,
+                                   verbose=False, project=str(tp.SORTIES / "yolo"), name=f"stats_{taille}", exist_ok=True)
+        finally:
+            modele.callbacks["on_val_batch_end"].remove(fin_de_lot)
+        return resultats, copie
+
+    return (stats_validation,)
+
+
+@app.cell(hide_code=True)
+def _(np, tp):
+    def ap_par_classe(stats, garder):
+        """Je recalcule avec ap_per_class de la bibliothèque l'AP à 0,5 et l'AP de 0,5 à 0,95 de chaque classe sur les
+        images gardées, données par un masque booléen ou par des indices qui peuvent se répéter. Je renvoie deux
+        tableaux d'une case par classe, à NaN pour une classe absente de ces images."""
+        from ultralytics.utils.metrics import ap_per_class
+
+        garder = np.asarray(garder)
+        indices = np.flatnonzero(garder) if garder.dtype == bool else garder
+        ap50, ap = np.full(len(tp.PPE_CLASSES), np.nan), np.full(len(tp.PPE_CLASSES), np.nan)
+        lier = {cle: np.concatenate([np.asarray(stats[cle][i]) for i in indices], 0)
+                for cle in ("tp", "conf", "pred_cls", "target_cls")} if len(indices) else {}
+        if not len(indices) or not len(lier["target_cls"]):
+            return ap50, ap
+        resultat = ap_per_class(lier["tp"], lier["conf"], lier["pred_cls"], lier["target_cls"])
+        ap50[resultat[6]] = resultat[5][:, 0]
+        ap[resultat[6]] = resultat[5].mean(1)
+        return ap50, ap
+
+    return (ap_par_classe,)
+
+
+@app.cell(hide_code=True)
+def _(np, time, torch):
+    def mediane_ms(fonction, repetitions=5):
+        """J'appelle une fois la fonction sans la chronométrer, puis repetitions fois, et je renvoie la médiane de ces
+        durées en millisecondes et le nombre de threads de torch pendant la mesure."""
+        fonction()
+        durees = []
+        for _ in range(repetitions):
+            debut = time.perf_counter()
+            fonction()
+            durees.append(1000 * (time.perf_counter() - debut))
+        return float(np.median(durees)), torch.get_num_threads()
+
+    return (mediane_ms,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    ap_par_classe,
+    boites_s3,
+    config_ppe,
+    famille,
+    images_train,
+    intervalle_images,
+    modele_fourni,
+    np,
+    predictions_val,
+    stats_validation,
+    torch,
+    tp,
+    verites_val,
+):
+    # Je relie l'AP de chaque classe à la taille et au nombre de ses boîtes, sur les 100 images de validation.
+    from scipy.stats import spearmanr as _spearman
+    from ultralytics.utils.torch_utils import select_device as _select
+
+    _r, _stats = stats_validation(modele_fourni, config_ppe, 416)
+    _noms, _ni = tp.PPE_CLASSES, len(_stats["fichiers"])
+    _ap50, _ap = ap_par_classe(_stats, np.ones(_ni, bool))
+    _tirages = [ap_par_classe(_stats, _ix) for _ix in np.random.default_rng(0).integers(0, _ni, (2000, _ni))]
+    _t50, _t = np.array([_x[0] for _x in _tirages]), np.array([_x[1] for _x in _tirages])
+    _rapports = np.divide(_t, _t50, out=np.full_like(_t, np.nan), where=_t50 > 0)
+    _q = lambda _v: tuple(float(_x) for _x in np.nanpercentile(_v, [2.5, 97.5]))
+    _par_classe = {_nom: {
+        "ap50": (float(_ap50[_k]), _q(_t50[:, _k])), "ap": (float(_ap[_k]), _q(_t[:, _k])),
+        "ecart": (float(_ap50[_k] - _ap[_k]), _q(_t50[:, _k] - _t[:, _k])),
+        "rapport": (float(_ap[_k] / _ap50[_k]) if _ap50[_k] > 0 else float("nan"), _q(_rapports[:, _k])),
+        "objets_val": int(_r.nt_per_class[_k]),
+    } for _k, _nom in enumerate(_noms)}
+
+    _fam = np.array([famille(tp.Path(_f)) for _f in _stats["fichiers"]])
+    _familles = {}
+    for _f in ("plan large", "plan rapproché"):
+        _ix = np.flatnonzero(_fam == _f)
+        _a50, _a = ap_par_classe(_stats, _ix)
+        _b = [ap_par_classe(_stats, _ix[_j]) for _j in np.random.default_rng(0).integers(0, len(_ix), (2000, len(_ix)))]
+        _m = np.array([[np.nanmean(_x[0]), np.nanmean(_x[1])] for _x in _b])  # moyenne des classes présentes
+        _familles[_f] = {"images": len(_ix), "classes": int((~np.isnan(_a50)).sum()),
+                         "ap50": dict(zip(_noms, _a50.tolist())), "ap": dict(zip(_noms, _a.tolist())),
+                         "map50": (float(np.nanmean(_a50)), _q(_m[:, 0])), "map": (float(np.nanmean(_a)), _q(_m[:, 1]))}
+
+    _t3 = boites_s3["train"]
+    _l, _h = _t3["boite"][:, 2] - _t3["boite"][:, 0], _t3["boite"][:, 3] - _t3["boite"][:, 1]
+    _echelle = _t3["cote_416"] / np.sqrt(_l * _h)  # passage à 416 px
+    _med = lambda _v, _k: float(np.median(_v[_t3["classe"] == _k]))
+    _boites = {_nom: {"nombre": int((_t3["classe"] == _k).sum()), "cote": _med(_t3["cote_416"], _k),
+                      "aire": _med(_t3["aire"], _k), "petit_cote": _med(np.minimum(_l, _h) * _echelle, _k),
+                      "allongement": _med(_l / _h, _k)} for _k, _nom in enumerate(_noms)}
+    _presentes = [_nom for _nom in _noms if not np.isnan(_par_classe[_nom]["ap50"][0])]
+    _spear = {_cle: {_x: tuple(float(_v) for _v in _spearman([_par_classe[_n][_cle][0] for _n in _presentes],
+                                                              [_boites[_n][_x] for _n in _presentes]))
+                     for _x in ("cote", "aire", "nombre")} for _cle in ("ap50", "ap")}
+
+    _ng = _noms.index("no_goggle")
+    _comptes = np.array([[_e["tp"], _e["fp"], _e["fn"]] for _e in (
+        evaluer_detections([(_x, _y) for _x, _y, _z in zip(*_p) if _z == _ng], list(_vb[_vc == _ng]))
+        for _p, (_vb, _vc) in zip(predictions_val, verites_val))])
+    _iou_decalee = lambda _s: (_s - 4) ** 2 / (2 * _s ** 2 - (_s - 4) ** 2)  # carré décalé de 4 px
+    _sous = {str(_p) for _p in sorted(images_train, key=str)[:round(0.3 * len(images_train))]}
+    _dans = np.array([str(images_train[_i]) in _sous for _i in _t3["image"]])
+    _compte = lambda _nom, _garder: int(((_t3["classe"] == _noms.index(_nom)) & _garder).sum())
+    _proche = _t3["famille"] == "plan rapproché"
+    _ck = torch.load(tp.MODELES / "tp2_yolov8n_ppe_20ep.pt", map_location="cpu", weights_only=False)
+
+    classes_s6 = {
+        "map50": float(_r.box.map50), "map": float(_r.box.map), "classes": _par_classe, "familles": _familles,
+        "boites": _boites, "spearman": _spear,
+        "no_goggle_001": (int(_comptes[:, 0].sum()), int(_comptes[:, 0].sum() + _comptes[:, 2].sum()),
+                          intervalle_images(_comptes, "rappel")),
+        "cote_min": {_s: next(_c for _c in range(5, 5000) if _iou_decalee(_c) >= _s) for _s in (0.5, 0.75, 0.95)},
+        "court": {"images": len(_sous), "plans_larges": sum(famille(tp.Path(_p)) == "plan large" for _p in _sous),
+                  "lunettes": (_compte("goggles", _dans), _compte("goggles", np.ones(len(_dans), bool))),
+                  "chariots_rapproches": (_compte("forklift", _dans & _proche), _compte("forklift", _proche))},
+        "checkpoint": {"epoques": _ck["train_args"]["epochs"], "warmup_epochs": _ck["train_args"]["warmup_epochs"],
+                       "close_mosaic": _ck["train_args"]["close_mosaic"], "temps": float(_ck["train_results"]["time"][-1])},
+        "appareil": {"bibliotheque": str(_select("", verbose=False)), "tp": str(tp.appareil())},
+    }
+    return (classes_s6,)
+
+
+@app.cell(hide_code=True)
+def _(
+    cfg_epoques,
+    cfg_fraction,
+    cfg_resolution,
+    config_ppe,
+    duree_court,
+    images_train,
+    mediane_ms,
+    mo,
+    modele_court,
+    modele_fourni,
+    tp,
+):
+    # Je sépare l'entraînement proprement dit des coûts fixes du fine-tuning court, puis j'extrapole au modèle fourni.
+    import csv as _csv
+
+    tp.bloquer_si(modele_court is None, mo, "Lancez d'abord le fine-tuning court : ce calcul part de sa durée.")
+    _lignes = list(_csv.DictReader((tp.SORTIES / "yolo" / "court" / "results.csv").read_text().splitlines()))
+    _colonne = float(_lignes[-1]["time"])  # sans la mise en place
+    _taille, _epoques = int(cfg_resolution.value), cfg_epoques.value
+    _n = round(len(images_train) * cfg_fraction.value)
+    _valider = lambda _m, _t, _nom: lambda: _m.val(data=str(config_ppe), split="val", imgsz=_t, batch=32, workers=0,
+                                                    plots=False, verbose=False, project=str(tp.SORTIES / "yolo"),
+                                                    name=_nom, exist_ok=True)
+    _v_court, _threads = mediane_ms(_valider(modele_court, _taille, "cout_court"))
+    _v_fourni, _ = mediane_ms(_valider(modele_fourni, 416, "cout_fourni"))
+    _v_court, _v_fourni = _v_court / 1000, _v_fourni / 1000
+    _propre = _colonne - _epoques * _v_court
+    _mise_en_place = duree_court - _colonne - _v_court  # avant la première époque
+    _facteur = (len(images_train) / _n) * (20 / _epoques) * (416 / _taille) ** 2
+    cout_s6 = {
+        "total": duree_court, "colonne": _colonne, "val_court": _v_court, "val_fourni": _v_fourni, "propre": _propre,
+        "fixes": duree_court - _propre, "mise_en_place": _mise_en_place, "facteur": _facteur,
+        "regle_total": duree_court * _facteur, "extrapolation": _propre * _facteur + _mise_en_place + 21 * _v_fourni,
+        "threads": _threads, "epoques": _epoques, "images": _n, "taille": _taille,
+    }
+    return (cout_s6,)
+
+
+@app.cell(hide_code=True)
+def _(classes_s6, mo, np, plt, tp):
+    # Je trace l'AP de chaque classe selon le côté médian de ses boîtes, puis par famille d'images.
+    _noms = tp.PPE_CLASSES
+    _c = classes_s6["classes"]
+    _fig, (_ax, _ax2) = plt.subplots(1, 2, figsize=(11, 4.2), gridspec_kw={"width_ratios": [1.5, 1]})
+    for _nom in _noms:
+        _x = classes_s6["boites"][_nom]["cote"]
+        _ax.plot([_x, _x], [_c[_nom]["ap"][0], _c[_nom]["ap50"][0]], color="lightgrey", lw=2, zorder=1)
+        for _cle, _couleur in [("ap50", "tab:blue"), ("ap", "tab:orange")]:
+            _v, (_bas, _haut) = _c[_nom][_cle]
+            _ax.errorbar(_x, _v, yerr=[[_v - _bas], [_haut - _v]], fmt="o", color=_couleur, ms=4, capsize=2, zorder=2)
+        _gauche = _nom == "helmet"  # sinon chevauche no_boots
+        _ax.annotate(f"{_nom} ({classes_s6['boites'][_nom]['nombre']})", (_x, _c[_nom]["ap50"][0]),
+                     textcoords="offset points", xytext=(-4 if _gauche else 4, 4), ha="right" if _gauche else "left",
+                     fontsize=7)
+    _ax.plot([], [], "o", color="tab:blue", label="AP à 0,5")
+    _ax.plot([], [], "o", color="tab:orange", label="AP de 0,5 à 0,95")
+    _ax.set_xscale("log")
+    _ax.set_xlabel("côté médian des boîtes d'entraînement à 416 px (échelle log)")
+    _ax.set_ylabel("AP sur la validation")
+    _ax.set_ylim(-0.03, 1)
+    _ax.legend(fontsize=8, loc="lower right")
+    _ax.set_title("AP de chaque classe selon la taille de ses boîtes", fontsize=10)
+    _y = np.arange(len(_noms))
+    for _f, _couleur, _marque in [("plan large", "tab:orange", "o"), ("plan rapproché", "tab:blue", "s")]:
+        _v = [classes_s6["familles"][_f]["ap50"][_nom] for _nom in _noms]
+        _ax2.plot(_v, _y, _marque, color=_couleur, ms=5, label=f"{_f} ({classes_s6['familles'][_f]['images']} images)")
+    _ax2.set_yticks(_y, _noms, fontsize=8)
+    _ax2.invert_yaxis()
+    _ax2.set_xlim(0, 1.04)
+    _ax2.set_xlabel("AP à 0,5 sur la validation")
+    _ax2.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2)
+    _ax2.set_title("AP à 0,5 de chaque classe par famille d'images", fontsize=10)
+    _fig.tight_layout()
+    _n = lambda v, d=2: f"{v:.{d}f}".replace(".", ",")
+    _s = classes_s6["spearman"]["ap50"]
+    mo.vstack([_fig, mo.md(
+        "À gauche, chaque classe porte son AP à 0,5 et son AP de 0,5 à 0,95, reliés par un trait, avec leurs intervalles "
+        "à 95 % obtenus en tirant 2000 fois les 100 images de validation avec remise, et entre parenthèses le nombre de "
+        "ses boîtes d'entraînement. À droite, une classe sans point n'a aucun objet dans la famille. Sur les 12 classes, "
+        f"la corrélation de rang entre l'AP à 0,5 et le côté médian des boîtes vaut {_n(_s['cote'][0])} "
+        f"(p = {_n(_s['cote'][1], 3)}), contre {_n(_s['nombre'][0])} (p = {_n(_s['nombre'][1])}) avec leur nombre.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Questions**
 
     1. Quelles classes sont les mieux et les moins bien détectées ? Reliez-le au nombre d'exemples et à la
@@ -1755,14 +2004,127 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(classes_s6, cout_s6, mo, tp):
+    # J'insère dans mes réponses les chiffres de l'AP par classe et du coût de l'entraînement.
+    mo.stop((cout_s6["epoques"], cout_s6["taille"], cout_s6["images"]) != (2, 320, classes_s6["court"]["images"]),
+            mo.callout(mo.md("Ma réponse décrit le fine-tuning court par défaut. Remettez ses réglages et relancez-le."),
+                       kind="warn"))
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _ic = lambda ic, d=1: f"{_pc(ic[0], d)} à {_pc(ic[1], d)} %"
+    _e = lambda v: f"{int(round(v)):,}".replace(",", " ")
+    _ap = lambda t, d=3: f"{_n(t[0], d)} ({_n(t[1][0], d)} à {_n(t[1][1], d)})"
+    _c, _b, _s = classes_s6["classes"], classes_s6["boites"], classes_s6["spearman"]["ap50"]
+    _large, _proche = classes_s6["familles"]["plan large"], classes_s6["familles"]["plan rapproché"]
+    _ng, _court, _ck = classes_s6["no_goggle_001"], classes_s6["court"], classes_s6["checkpoint"]
+    _min = min(_c, key=lambda _nom: _c[_nom]["ecart"][0])
+    _haut_autres = max(_c[_nom]["ecart"][1][1] for _nom in _c if _nom != "goggles")  # borne haute des autres
+    _k = cout_s6
+    _warm = min(_ck["warmup_epochs"], _k["epoques"] - 1)  # règle de la bibliothèque
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
-    3. ...
+    #### 1
+
+    `Person`, `goggles` et `vest` ont les trois plus hautes valeurs d'AP à 0,5, avec {_ap(_c["Person"]["ap50"])},
+    {_ap(_c["goggles"]["ap50"])} et {_ap(_c["vest"]["ap50"])}. Leurs intervalles recouvrent pourtant ceux de
+    `forklift`, `helmet`, `no_boots` et `no_vest` (graphique de cette étape), si bien que je ne peux pas les
+    départager de ces classes. Seule `no_goggle` se détache nettement, à {_ap(_c["no_goggle"]["ap50"])}, puisque la
+    borne haute de son intervalle reste sous la borne basse de toutes les autres classes. Viennent ensuite `no_helmet`,
+    à {_ap(_c["no_helmet"]["ap50"])}, et `no_gloves`, à {_ap(_c["no_gloves"]["ap50"])}, dont les intervalles se
+    recouvrent. Le modèle rate donc presque tous les visages sans lunettes, et les autres classes ne se rangent qu'en
+    groupes.
+
+    Le classement va de pair avec la taille des boîtes bien plus qu'avec leur nombre. Sur les {len(tp.PPE_CLASSES)}
+    classes, l'AP à 0,5 suit le côté médian des boîtes d'entraînement (corrélation de rang de {_n(_s["cote"][0], 2)},
+    p = {_n(_s["cote"][1], 3)}) et leur aire médiane en part de l'image, celle du deuxième graphique de l'étape 3
+    ({_n(_s["aire"][0], 2)}, p = {_n(_s["aire"][1], 3)}), mais pas leur nombre, celui du premier graphique de
+    l'étape 3 ({_n(_s["nombre"][0], 2)}, p = {_n(_s["nombre"][1], 2)}). `forklift`, deuxième classe la plus rare avec
+    {_e(_b["forklift"]["nombre"])} boîtes, atteint {_ap(_c["forklift"]["ap50"])} avec des boîtes de
+    {_e(_b["forklift"]["cote"])} pixels de côté en médiane, une fois l'image ramenée à 416 pixels (graphique de cette
+    étape). Une classe aux objets grands dans l'image est donc en général bien détectée, même avec peu d'exemples.
+
+    Les plans larges, dont les objets sont plus petits, obtiennent un score bien plus bas. Le même modèle y atteint un
+    mAP à 0,5 de {_ap(_large["map50"])} sur les {_large["images"]} plans larges de la validation, contre
+    {_ap(_proche["map50"])} sur les {_proche["images"]} plans rapprochés, et le panneau de droite du graphique de cette
+    étape montre que `no_helmet` perd presque tout son AP dans les plans larges. L'AP de `goggles` ne se mesure que
+    sur des plans rapprochés, puisque les plans larges de la validation ne contiennent aucune paire de lunettes et ne
+    portent que {_large["classes"]} des {len(tp.PPE_CLASSES)} classes. Son bon score décrit donc les gros plans, et
+    non les plans larges du chantier.
+
+    Le rappel de `no_goggle` reste faible même sans filtre de confiance. Au seuil de 0,01, le modèle ne retrouve que
+    {_ng[0]} des {_ng[1]} visages sans lunettes de la validation, soit {_pc(_ng[0] / _ng[1])} % ({_ic(_ng[2])},
+    intervalle tiré sur les images), et ce rappel plafonne son AP. Son AP reste donc bas quel que soit le réglage,
+    puisque la plupart des visages sans lunettes ne reçoivent jamais de boîte `no_goggle` bien placée.
+
+    #### 2
+
+    Parce que le mAP de 0,5 à 0,95 est la moyenne des AP calculés à dix seuils d'IoU, de 0,5 à 0,95 par pas de 0,05, et
+    qu'aucun de ces AP ne dépasse celui à 0,5. Une boîte appariée à un seuil strict l'est aussi à 0,5, si bien que
+    chaque terme de la moyenne vaut au plus l'AP à 0,5. Exiger un cadrage plus précis ne peut que retirer des
+    détections justes, jamais en ajouter. Les {len(tp.PPE_CLASSES)} classes le confirment, puisque le plus petit
+    écart, celui de `{_min}`, vaut encore {_ap(_c[_min]["ecart"])}.
+
+    L'écart est le plus grand pour `goggles`, à {_ap(_c["goggles"]["ecart"])}, et son intervalle le sépare de toutes les
+    autres classes, dont la plus haute borne atteint {_n(_haut_autres, 3)}. Le petit côté de ses boîtes n'explique
+    pas cet écart. `helmet`, `boots` et `gloves` ont des boîtes au petit côté médian presque égal, de
+    {_n(_b["helmet"]["petit_cote"])}, {_n(_b["boots"]["petit_cote"])} et {_n(_b["gloves"]["petit_cote"])} pixels
+    contre {_n(_b["goggles"]["petit_cote"])} pour `goggles`, une fois l'image ramenée à 416 pixels, et elles ne perdent
+    que {_ap(_c["helmet"]["ecart"])}, {_ap(_c["boots"]["ecart"])} et {_ap(_c["gloves"]["ecart"])}. Je suppose que la
+    forme des lunettes, {_n(_b["goggles"]["allongement"])} fois plus larges que hautes en médiane, et leurs bords
+    entre la monture et la sangle rendent le cadrage moins régulier d'une annotation à l'autre, mais je ne l'ai pas
+    mesuré. Le modèle trouve donc bien les lunettes, mais il les encadre mal.
+
+    Le petit écart de `no_goggle` ne vient pas d'un bon cadrage. Son AP à 0,5 n'est que de
+    {_ap(_c["no_goggle"]["ap50"])}, si bien qu'il ne lui reste presque rien à perdre aux seuils stricts. Avec le
+    décalage de 4 pixels de l'indice, une boîte carrée doit mesurer {classes_s6["cote_min"][0.5]} pixels pour passer
+    0,5, {classes_s6["cote_min"][0.75]} pour 0,75 et {classes_s6["cote_min"][0.95]} pour 0,95, et une boîte
+    `no_goggle` mesure {_n(_b["no_goggle"]["cote"])} pixels de côté en médiane. Les têtes nues, plus petites encore
+    avec {_n(_b["no_helmet"]["cote"])} pixels, gardent pourtant un AP à 0,5 de {_ap(_c["no_helmet"]["ap50"])}, si
+    bien que la taille seule n'explique pas le score presque nul de `no_goggle`. Le modèle cadre donc les têtes nues
+    qu'il trouve bien mieux qu'à 4 pixels près.
+
+    Le rapport entre l'AP de 0,5 à 0,95 et l'AP à 0,5 mesure mieux ce coût du cadrage que l'écart, parce qu'il ne
+    dépend pas du niveau de l'AP. Il vaut {_ap(_c["no_goggle"]["rapport"], 2)} pour `no_goggle` et
+    {_ap(_c["goggles"]["rapport"], 2)} pour `goggles`, contre {_ap(_c["Person"]["rapport"], 2)} pour `Person`. Ce
+    rapport dit quelle part de la qualité à 0,5 survit quand j'exige un cadrage précis.
+
+    #### 3
+
+    Environ {_e(_k["extrapolation"] / 60)} minutes ({_e(_k["extrapolation"])} s) sur le processeur de mon Mac avec
+    {_k["threads"]} threads, d'après mon fine-tuning court. Le fichier du modèle fourni enregistre {_e(_ck["temps"])} s,
+    soit {_e(_ck["temps"] / 60)} minutes, pour ses {_ck["epoques"]} époques, sans la mise en place ni la validation
+    finale. Ce fichier ne dit pas sur quelle machine ces {_e(_ck["temps"])} s ont été mesurées, puisque son réglage
+    d'appareil est resté automatique, si bien que les deux durées ne se comparent pas comme une mesure de vitesse. La
+    durée enregistrée ne dit donc rien du temps qu'il faudrait sur mon Mac.
+
+    Mon fine-tuning court a pris {_e(_k["total"])} s sur le processeur de mon Mac avec {_k["threads"]} threads, dans
+    une session où une prédiction avait déjà tourné, dont {_n(_k["propre"])} s d'entraînement proprement dit. J'obtiens
+    ce dernier en retirant de la colonne de temps de son fichier de résultats, {_n(_k["colonne"])} s, ses
+    {_k["epoques"]} validations à {_k["taille"]} px, de {_n(_k["val_court"], 2)} s chacune. La règle de l'énoncé
+    multiplie cet entraînement par {_n(_k["facteur"])}, le produit des rapports d'images et d'époques et du carré du
+    rapport des résolutions, puis j'ajoute la mise en place et une validation du modèle fourni à 416 px par époque et
+    une finale, de {_n(_k["val_fourni"], 2)} s chacune. Appliquée au total, la même règle donnerait environ
+    {_e(_k["regle_total"] / 60)} minutes, parce qu'elle multiplierait aussi la mise en place, qui ne dépend ni des
+    images ni de la résolution, et les validations, faites sur les mêmes {_large["images"] + _proche["images"]}
+    images à chaque époque. Ces frais font environ {_e(5 * round(20 * _k["fixes"] / _k["total"]))} % de mon essai
+    court, et il ne faut pas les multiplier avec le reste.
+
+    La bibliothèque entraîne sur le processeur, car elle ne choisit pas d'elle-même la puce graphique de mon Mac. Le
+    modèle nano à 416 pixels s'entraîne pourtant sur toutes les images en environ {_e(_k["extrapolation"] / 60)}
+    minutes d'après mon extrapolation, sur ce processeur avec {_k["threads"]} threads. Chaque réglage à comparer coûte
+    ces mêmes minutes, si bien qu'une recherche de réglages ou un modèle plus gros demande une carte graphique, qui
+    ramène chaque essai à une durée supportable.
+
+    Mon fine-tuning court n'est pas pour autant l'entraînement fourni en petit. Ses {_court["images"]} images sont les
+    premiers fichiers par ordre de nom, dont {_court["plans_larges"]} plans larges, avec {_court["lunettes"][0]} des
+    {_court["lunettes"][1]} boîtes de lunettes de l'entraînement complet et aucune des
+    {_court["chariots_rapproches"][1]} boîtes de chariot élévateur des plans rapprochés. Avec {_k["epoques"]} époques,
+    la bibliothèque réduit à {_e(_warm)} époque la montée progressive du taux d'apprentissage, et elle retire dès la
+    première la mosaïque, qui assemble quatre images en une pendant l'entraînement. Le modèle fourni a eu
+    {_e(_ck["warmup_epochs"])} époques de montée et {_ck["close_mosaic"]} époques finales sans mosaïque. Mon essai
+    mesure donc le coût d'une époque, et non la qualité qu'aurait le modèle fourni à moindre échelle.
     """)
     return
 
