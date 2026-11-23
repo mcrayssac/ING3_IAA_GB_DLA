@@ -2164,8 +2164,19 @@ def _(mo):
 @app.function
 def courbe_seuils(predictions_par_image, verites_par_image, seuils):
     """Précision, rappel et F1 cumulés sur toutes les images, pour chaque seuil de confiance."""
-    # TODO 5
-    raise NotImplementedError("À compléter")
+    resultat = {"seuil": [], "precision": [], "rappel": [], "f1": []}
+    for seuil in seuils:
+        vp = fp = fn = 0
+        for preds, verites in zip(predictions_par_image, verites_par_image):  # aussi les images sans objet
+            r = evaluer_detections([(b, s) for b, s in preds if s >= seuil], verites)
+            vp, fp, fn = vp + r["tp"], fp + r["fp"], fn + r["fn"]
+        p = vp / (vp + fp) if vp + fp else 0.0
+        rap = vp / (vp + fn) if vp + fn else 0.0
+        resultat["seuil"].append(seuil)
+        resultat["precision"].append(p)
+        resultat["rappel"].append(rap)
+        resultat["f1"].append(2 * p * rap / (p + rap) if p + rap else 0.0)
+    return resultat
 
 
 @app.cell(hide_code=True)
@@ -2227,6 +2238,204 @@ def _(
     mo.vstack([_fig, mo.md(f"Sur la validation, F1 maximal : **{courbe['f1'][_i]:.2f}** au seuil **{courbe['seuil'][_i]}** "
                            f"(précision {courbe['precision'][_i]:.0%}, rappel {courbe['rappel'][_i]:.0%}).")])
     return (courbe,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    centre_dans,
+    famille,
+    intervalle_exact,
+    intervalle_images,
+    intervalle_part,
+    np,
+    tp,
+):
+    def bilan_seuil(predictions, verites, chemins, classe, seuil):
+        """Pour une classe et un seuil de confiance, sur les images données, j'apparie les boîtes gardées aux objets
+        annotés comme evaluer_detections. Je renvoie les vrais positifs, fausses boîtes et oublis, la précision et le
+        rappel avec leur intervalle tiré sur les images et celui de la formule de l'énoncé, les images avec un objet qui
+        donnent une alerte, celles qui ont une boîte juste et les images sans objet qui donnent une alerte, avec leur
+        intervalle exact, le rappel par côté à 416 px et par famille d'images, et la liste des oublis et des fausses
+        boîtes. Une fausse boîte est « mal placée » si elle touche un objet de sa classe (IoU d'au moins 0,1), sinon
+        « sur une autre tête » si elle touche un casque, ou une tête nue pour une boîte de casque, sinon « sur une
+        personne sans tête annotée » si son centre tombe dans une personne, et « fond » sinon. Un oubli est « sous le
+        seuil » si une boîte de sa classe sous le seuil, au plancher de 0,01, le recouvre à 0,5, « mal placé » si elle le touche à 0,1,
+        « pris par une autre classe » si une boîte d'une autre classe le recouvre à 0,3, et « jamais proposé » sinon."""
+        k = tp.PPE_CLASSES.index(classe)
+        voisine = tp.PPE_CLASSES.index("no_helmet" if classe == "helmet" else "helmet")
+        personne = tp.PPE_CLASSES.index("Person")
+        comptes, alertes, objets, oublis, fausses = [], [], [], [], []
+        for i, ((boites, scores, classes), (vb, vc), chemin) in enumerate(zip(predictions, verites, chemins)):
+            echelle = 416 / max(Image.open(chemin).size)
+            vraies = list(np.asarray(vb, float)[vc == k])
+            gardees = sorted([(b, float(s)) for b, s, c in zip(boites, scores, classes) if c == k and s >= seuil],
+                             key=lambda x: -x[1])
+            libres, fausses_ici = list(range(len(vraies))), []
+            for b, s in gardees:
+                j = max(libres, key=lambda j: iou(b, vraies[j]), default=None)
+                if j is not None and iou(b, vraies[j]) >= 0.5:
+                    libres.remove(j)
+                else:
+                    fausses_ici.append((b, s))
+            comptes.append((len(gardees) - len(fausses_ici), len(fausses_ici), len(libres)))
+            assert comptes[-1] == tuple(evaluer_detections(gardees, vraies)[x] for x in ("tp", "fp", "fn"))
+            alertes.append((len(vraies) > 0, len(gardees) > 0))
+            cote = lambda b: float(np.sqrt(max(0.0, (b[2] - b[0]) * (b[3] - b[1]))) * echelle)
+            for j, v in enumerate(vraies):
+                objets.append((i, cote(v), famille(chemin), j not in libres))
+            for b, s in fausses_ici:
+                if any(iou(b, v) >= 0.1 for v in vraies):
+                    categorie = "mal placée"
+                elif any(iou(b, v) >= 0.1 for v in vb[vc == voisine]):
+                    categorie = "sur une autre tête"
+                elif any(centre_dans(b, v) for v in vb[vc == personne]):
+                    categorie = "sur une personne sans tête annotée"
+                else:
+                    categorie = "fond"
+                fausses.append({"image": i, "chemin": chemin, "boite": [float(x) for x in b], "score": s,
+                                "cote_416": cote(b), "famille": famille(chemin), "categorie": categorie})
+            for j in libres:
+                sous = max((iou(b, vraies[j]) for b, s, c in zip(boites, scores, classes) if c == k and s < seuil),
+                           default=0.0)
+                meme = max((iou(b, vraies[j]) for b, c in zip(boites, classes) if c == k), default=0.0)
+                autre = max((iou(b, vraies[j]) for b, c in zip(boites, classes) if c != k), default=0.0)
+                categorie = ("sous le seuil" if sous >= 0.5 else "mal placé" if meme >= 0.1
+                             else "pris par une autre classe" if autre >= 0.3 else "jamais proposé")
+                oublis.append({"image": i, "chemin": chemin, "boite": [float(x) for x in vraies[j]],
+                               "cote_416": cote(vraies[j]), "famille": famille(chemin), "categorie": categorie})
+        comptes, alertes = np.array(comptes).reshape(-1, 3), np.array(alertes).reshape(-1, 2)
+        vp, fp, fn = (int(x) for x in comptes.sum(0))
+        formule = lambda q, n: (q - 1.96 * np.sqrt(q * (1 - q) / max(n, 1)), q + 1.96 * np.sqrt(q * (1 - q) / max(n, 1)))
+        precision, rappel = vp / max(1, vp + fp), vp / max(1, vp + fn)
+        part = lambda kk, n: (int(kk), int(n), intervalle_exact(int(kk), int(n)))
+        avec, juste = alertes[:, 0], comptes[:, 0] > 0
+
+        def groupe(garder, images=None):
+            lignes = np.zeros((len(chemins), 2), int)
+            for i, cote_416, fam, trouve in objets:
+                if garder(cote_416, fam):
+                    lignes[i] += (trouve, 1)
+            lignes = lignes[images] if images is not None else lignes[lignes[:, 1] > 0]  # images du groupe
+            return int(lignes[:, 0].sum()), int(lignes[:, 1].sum()), intervalle_part(lignes)
+
+        tailles = [("moins de 8", 0, 8), ("8 à 16", 8, 16), ("16 à 32", 16, 32), ("32 et plus", 32, np.inf)]
+        return {
+            "classe": classe, "seuil": seuil, "tp": vp, "fp": fp, "fn": fn, "images": len(chemins),
+            "precision": (precision, intervalle_images(comptes, "precision"), formule(precision, vp + fp)),
+            "rappel": (rappel, intervalle_images(comptes, "rappel"), formule(rappel, vp + fn)),
+            "alerte_avec": part(alertes[avec, 1].sum(), avec.sum()), "juste": part(juste[avec].sum(), avec.sum()),
+            "alerte_sans": part(alertes[~avec, 1].sum(), (~avec).sum()),
+            "tailles": {nom: groupe(lambda c, f, bas=bas, haut=haut: bas <= c < haut) for nom, bas, haut in tailles},
+            "familles": {f: groupe(lambda c, g, f=f: g == f, np.array([famille(p) == f for p in chemins]))
+                         for f in ("plan large", "plan rapproché")},
+            "oublis": oublis, "fausses": fausses,
+            "categories": {c: sum(x["categorie"] == c for x in fausses) for c in
+                           ("mal placée", "sur une autre tête", "sur une personne sans tête annotée", "fond")},
+            "categories_oublis": {c: sum(x["categorie"] == c for x in oublis) for c in
+                                  ("sous le seuil", "mal placé", "pris par une autre classe", "jamais proposé")},
+        }
+
+    return (bilan_seuil,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(bilan_seuil, images_val, mo, np, ok_todo5, predictions_val, tp, verites_val):
+    # Je fixe sur la validation le seuil de no_helmet par le coût des erreurs, et celui de helmet par son meilleur F1.
+    tp.bloquer_si(not ok_todo5, mo, "Terminez le TODO 5 d'abord.")
+    _grille = [float(_s) for _s in np.round(np.arange(0.05, 0.96, 0.05), 2)]
+    _courbes, _comptes = {}, {}
+    for _nom in ("no_helmet", "helmet"):
+        _c = tp.PPE_CLASSES.index(_nom)
+        _preds = [[(b, s) for b, s, k in zip(*p) if k == _c] for p in predictions_val]
+        _ver = [list(vb[vc == _c]) for vb, vc in verites_val]
+        _courbes[_nom] = courbe_seuils(_preds, _ver, _grille)
+        _lignes = []
+        for _s in _grille:
+            _e = [evaluer_detections([(b, x) for b, x in _p if x >= _s], _v) for _p, _v in zip(_preds, _ver)]
+            _sans = sum(1 for _p, _v in zip(_preds, _ver) if not _v and any(x >= _s for _, x in _p))
+            _lignes.append([sum(r["tp"] for r in _e), sum(r["fp"] for r in _e), sum(r["fn"] for r in _e), _sans])
+        _comptes[_nom] = np.array(_lignes)
+    _vp, _fp, _fn, _sans = _comptes["no_helmet"].T
+    _cout = 10 * _fn + _fp  # un oubli, 10 fausses boîtes
+    _i = int(np.argmin(_cout))
+    _i35 = _grille.index(0.35)
+    _gagne = lambda _x: max(((_x[_i] - _x[_j]) / (_fn[_j] - _fn[_i]) for _j in range(len(_grille)) if _fn[_j] > _fn[_i]),  # ratio dès lequel il gagne
+                            default=0.0)
+    _optimaux = {_grille[_j] for _r in np.arange(0.01, 100, 0.01) for _j in np.flatnonzero(_r * _fn + _fp == (_r * _fn + _fp).min())}
+    _he = int(np.argmax(_courbes["helmet"]["f1"]))
+    seuils_s7 = {
+        "grille": _grille, "courbes": _courbes, "comptes": _comptes, "cout": _cout,
+        "no_helmet": _grille[_i], "helmet": _grille[_he],
+        "equilibre_boites": _gagne(_fp), "equilibre_images": _gagne(_sans),
+        "equilibre_035": ((_fp[_i] - _fp[_i35]) / (_fn[_i35] - _fn[_i]) if _fn[_i35] > _fn[_i] else float("nan"),
+                          (_sans[_i] - _sans[_i35]) / (_fn[_i35] - _fn[_i]) if _fn[_i35] > _fn[_i] else float("nan")),
+        "jamais_optimaux": [_s for _s in _grille if _s not in _optimaux],
+        "bilans": {"no_helmet": bilan_seuil(predictions_val, verites_val, images_val, "no_helmet", _grille[_i]),
+                   "no_helmet_035": bilan_seuil(predictions_val, verites_val, images_val, "no_helmet", 0.35),
+                   "helmet": bilan_seuil(predictions_val, verites_val, images_val, "helmet", _grille[_he])},
+    }
+    return (seuils_s7,)
+
+
+@app.cell(hide_code=True)
+def _(mo, np, plt, seuils_s7):
+    # Je trace ce que coûte et rapporte un seuil plus bas pour no_helmet, puis le rappel par taille de tête.
+    _g = np.array(seuils_s7["grille"])
+    _vp, _fp, _fn, _sans = seuils_s7["comptes"]["no_helmet"].T
+    _retenu = seuils_s7["no_helmet"]
+    _fig, (_ax, _ax2) = plt.subplots(1, 2, figsize=(11, 3.8))
+    _ax.plot(_g, _vp, "o-", color="tab:green", ms=3, label=f"têtes nues trouvées (sur {_vp[0] + _fn[0]})")
+    _ax.plot(_g, _fp, "s-", color="tab:red", ms=3, label="fausses boîtes")
+    _ax.plot(_g, _sans, "^--", color="tab:purple", ms=3,
+             label=f"images sans tête nue qui donnent une alerte (sur {seuils_s7['bilans']['no_helmet']['alerte_sans'][1]})")
+    for _v in sorted({_retenu, 0.35}):
+        _ax.axvline(_v, color="grey", ls=":", lw=1)
+        _ax.text(_v, _fp.max() * 0.95, f" {_v:.2f}".replace(".", ","), fontsize=8, color="grey")
+    _ax.set_xlabel("seuil de confiance")
+    _ax.set_ylabel("nombre")
+    _ax.legend(fontsize=7, loc="upper right")
+    _ax.set_title("Ce que change le seuil pour no_helmet", fontsize=10)
+    _tailles = list(seuils_s7["bilans"]["no_helmet"]["tailles"])
+    _x = np.arange(len(_tailles))
+    for _d, (_cle, _couleur) in zip((-0.2, 0.2), [("no_helmet", "tab:green"), ("no_helmet_035", "tab:grey")]):
+        _b = seuils_s7["bilans"][_cle]
+        _k = np.array([_b["tailles"][_t][0] for _t in _tailles])
+        _n = np.array([_b["tailles"][_t][1] for _t in _tailles])
+        _ic = np.array([_b["tailles"][_t][2] for _t in _tailles])
+        _taux = _k / np.maximum(_n, 1)
+        _ax2.bar(_x + _d, 100 * _taux, 0.4, color=_couleur, yerr=100 * np.abs(_ic.T - _taux), capsize=2,
+                 label=f"seuil {_b['seuil']:.2f}".replace(".", ","))
+        for _xi, _ki, _ni in zip(_x + _d, _k, _n):
+            _ax2.text(_xi, 2, f"{_ki}/{_ni}", ha="center", fontsize=7)
+    _ax2.set_xticks(_x, [f"{_t} px" for _t in _tailles], fontsize=8)
+    _ax2.set_xlabel("côté de la tête nue une fois l'image ramenée à 416 px")
+    _ax2.set_ylabel("rappel (%)")
+    _ax2.set_ylim(0, 105)
+    _ax2.legend(fontsize=8, loc="upper left")
+    _ax2.set_title("Rappel de no_helmet par taille de tête", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        f"Chaque compte vient des {seuils_s7['bilans']['no_helmet']['images']} images de validation, et aucun ne vient du "
+        "test. À droite, les barres d'erreur donnent l'intervalle à 95 % obtenu en tirant avec remise les images qui portent "
+        "des têtes de cette taille, et l'intervalle exact quand aucune ou toutes sont trouvées.")])
+    return
 
 
 @app.cell(hide_code=True)
@@ -2321,6 +2530,105 @@ def _(
 
 
 @app.cell(hide_code=True)
+def _(
+    Image,
+    bilan_seuil,
+    bouton_test,
+    detecter_casques_couleur,
+    famille,
+    hsv_aire,
+    hsv_sat,
+    hsv_teinte,
+    hsv_val,
+    images_test,
+    mo,
+    np,
+    ok_todo5,
+    predictions_test,
+    seuils_s7,
+    tp,
+    verites_test,
+):
+    # Je mesure une seule fois sur le test les deux seuils fixés sur la validation, et la baseline sur les mêmes images.
+    tp.bloquer_si(not ok_todo5, mo, "Terminez le TODO 5 d'abord.")
+    test_s7 = None
+    if tp.lance(bouton_test):
+        mo.stop({"teinte": list(hsv_teinte.value), "sat": hsv_sat.value, "val": hsv_val.value, "aire": hsv_aire.value}
+                != {"teinte": [15, 30], "sat": 100, "val": 175, "aire": 900},
+                mo.callout(mo.md("Mon bilan compare la baseline avec les réglages par défaut. Remettez-les et recliquez."),
+                           kind="warn"))
+        _bilans = {_nom: bilan_seuil(predictions_test, verites_test, images_test, _nom, seuils_s7[_nom])
+                   for _nom in ("no_helmet", "helmet")}
+        _k = tp.PPE_CLASSES.index("helmet")
+        _paires = []
+        for _p, (_b, _s, _c), (_vb, _vc) in zip(images_test, predictions_test, verites_test):
+            _img = tp.lire_image_rgb(_p, cote_max=640)
+            _, _base = detecter_casques_couleur(_img)
+            _echelle = _img.shape[1] / Image.open(_p).size[0]
+            _rm = evaluer_detections([(b, s) for b, s, c in zip(_b, _s, _c) if c == _k and s >= seuils_s7["helmet"]],
+                                     list(_vb[_vc == _k]))
+            _rb = evaluer_detections(_base, list(_vb[_vc == _k] * _echelle))
+            _paires.append([_rm["tp"], _rm["fp"], _rm["fn"], _rb["tp"], _rb["fp"], _rb["fn"]])
+        _paires = np.array(_paires)
+
+        def _mesures(_ix):
+            _s = _paires[_ix].sum(0)
+            _r = lambda _v: _v[0] / max(1, _v[0] + _v[2])
+            _f1 = lambda _v: 2 * _v[0] / max(1, 2 * _v[0] + _v[1] + _v[2])
+            return np.array([_r(_s[:3]), _f1(_s[:3]), _r(_s[3:]), _f1(_s[3:])])
+
+        _n = len(images_test)
+        _tirages = np.array([_mesures(_ix) for _ix in np.random.default_rng(0).integers(0, _n, (2000, _n))])
+        _ecarts = _tirages[:, :2] - _tirages[:, 2:]  # modèle moins baseline
+        _point = _mesures(np.arange(_n))
+        _etiquettes = {}
+        for _nom in ("no_helmet", "helmet"):
+            _c = tp.PPE_CLASSES.index(_nom)
+            _par_image = [(famille(_p), int((_vc == _c).sum())) for _p, (_, _vc) in zip(images_test, verites_test)]
+            _total = sum(_x for _, _x in _par_image)
+            _etiquettes[_nom] = {"objets": _total, "images": sum(1 for _, _x in _par_image if _x),
+                                 "part_large": sum(_x for _f, _x in _par_image if _f == "plan large") / max(1, _total)}
+        test_s7 = {
+            "no_helmet": _bilans["no_helmet"], "helmet": _bilans["helmet"], "seuils": (seuils_s7["no_helmet"], seuils_s7["helmet"]),
+            "modele": dict(zip(("tp", "fp", "fn"), _paires[:, :3].sum(0).tolist())),
+            "baseline": dict(zip(("tp", "fp", "fn"), _paires[:, 3:].sum(0).tolist())),
+            "rappel": (float(_point[0]), float(_point[2])), "f1": (float(_point[1]), float(_point[3])),
+            "ecart_rappel": (float(_point[0] - _point[2]), tuple(float(_v) for _v in np.percentile(_ecarts[:, 0], [2.5, 97.5]))),
+            "ecart_f1": (float(_point[1] - _point[3]), tuple(float(_v) for _v in np.percentile(_ecarts[:, 1], [2.5, 97.5]))),
+            "etiquettes": _etiquettes,
+        }
+    mo.md("Mon bilan du test attend le bouton de mesure sur le test.") if test_s7 is None else None
+    return (test_s7,)
+
+
+@app.cell(hide_code=True)
+def _(Image, mo, np, test_s7, tp):
+    # J'agrandis les quatre plus grandes têtes nues oubliées et les quatre fausses boîtes de plus haut score du test.
+    mo.stop(test_s7 is None)
+    _b = test_s7["no_helmet"]
+    _choix = ([("oubli", _x, 1) for _x in sorted(_b["oublis"], key=lambda _o: -_o["cote_416"])[:4]]
+              + [("fausse boîte", _x, 0) for _x in sorted(_b["fausses"], key=lambda _o: -_o["score"])[:4]])
+    _morceaux, _titres = [], []
+    for _genre, _x, _couleur in _choix:
+        _img = np.asarray(Image.open(_x["chemin"]).convert("RGB"))
+        _x1, _y1, _x2, _y2 = _x["boite"]
+        _marge = max(24, 0.5 * max(_x2 - _x1, _y2 - _y1))  # moitié de sa taille
+        _a, _g = int(max(0, _y1 - _marge)), int(max(0, _x1 - _marge))
+        _morceau = _img[_a:int(min(_img.shape[0], _y2 + _marge)), _g:int(min(_img.shape[1], _x2 + _marge))].copy()
+        _morceaux.append(tp.dessiner_boites(_morceau, [[_x1 - _g, _y1 - _a, _x2 - _g, _y2 - _a]], classes=[_couleur],
+                                            epaisseur=1))
+        _titres.append(f"{_genre}, {_x['cote_416']:.0f} px à 416\n{_x['famille']}, {_x['categorie']}")
+    mo.stop(not _morceaux, mo.md("Aucune erreur sur le test au seuil retenu."))
+    _seuil = f"{test_s7['seuils'][0]:.2f}".replace(".", ",")
+    mo.vstack([tp.grille(_morceaux, _titres, n_col=4, taille=2.8), mo.md(
+        f"Au seuil retenu de {_seuil}, je garde les quatre têtes nues oubliées les plus grandes, en vert, "
+        "et les quatre fausses boîtes de plus haut score, en rouge, chacune avec une marge de la moitié de sa taille et "
+        "d'au moins 24 pixels, puis agrandie à la même taille. J'ai fixé cette règle avant de mesurer le test, si bien "
+        "que la grille ne choisit pas ses exemples.")])
+    return
+
+
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
     **Questions**
@@ -2338,14 +2646,164 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(application_s9, mo, np, seuils_s7, test_s7):
+    # J'insère dans mes réponses les chiffres des seuils sur la validation, puis ceux du test.
+    mo.stop(test_s7 is None, mo.md("Ma réponse attend la mesure sur le test."))
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _ic = lambda ic, d=1: f"{_pc(ic[0], d)} à {_pc(ic[1], d)} %"
+    _taux = lambda t: f"{_pc(t[0])} % ({_ic(t[1])})"
+    _part = lambda t: f"{_pc(t[0] / t[1])} % ({_ic(t[2])})"
+    _s = seuils_s7
+    _g = _s["grille"]
+    _vp, _fp, _fn, _sans = _s["comptes"]["no_helmet"].T
+    _b, _b35 = _s["bilans"]["no_helmet"], _s["bilans"]["no_helmet_035"]
+    _i, _j = _g.index(_s["no_helmet"]), _g.index(_b35["seuil"])
+    _plat = min(_t for _t, _v in zip(_g, _vp) if _v == _vp[_j])  # début du palier de rappel
+    _f1 = _s["courbes"]["no_helmet"]["f1"]
+    _he = _s["courbes"]["helmet"]["f1"][_g.index(_s["helmet"])]
+    _t, _t35 = _n(_s["no_helmet"], 2), _n(_b35["seuil"], 2)
+    _T, _a = test_s7["no_helmet"], application_s9["sens"]["droite"]
+    _nt, _nv = _T["tp"] + _T["fn"], _b["tp"] + _b["fn"]
+    _attendu = sum(_b["tailles"][_k][0] / _b["tailles"][_k][1] * _T["tailles"][_k][1] for _k in _T["tailles"]) / _nt
+    _largeur = lambda ic: ic[1] - ic[0]
+    _points = lambda ic: round(100 * ic[1], 1) - round(100 * ic[0], 1)  # bornes affichées
+    _ou, _fa = _T["oublis"], _T["fausses"]
+    _ou_large = [_x for _x in _ou if _x["famille"] == "plan large"]
+    _haut = sorted(_fa, key=lambda _x: -_x["score"])[:4]  # règle de la grille
+    _grands = sorted(_ou, key=lambda _x: -_x["cote_416"])[:4]
+    _mediane = lambda c: _n(float(np.median([_x["cote_416"] for _x in _ou if _x["categorie"] == c])))
+    _io, _if = sorted({_x["image"] for _x in _ou})[:3], sorted({_x["image"] for _x in _fa})[:3]  # galeries de l'énoncé
+    _famille = {_x["image"]: _x["famille"] for _x in _ou + _fa}
+    assert len(_haut) == len(_grands) == 4 and all(_x["categorie"] == "mal placée" for _x in _haut)
+    assert all(_famille[_i] == "plan large" for _i in _io + _if)
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
-    3. ...
+    #### 1
+
+    Je retiens {_t}, la plus basse valeur du curseur, parce que chaque tête nue trouvée en plus à ce seuil vaut bien
+    plus que les fausses boîtes ajoutées. Sur la validation, le modèle trouve {_vp[_j]} des {_vp[_j] + _fn[_j]} têtes
+    nues pour tout seuil de {_n(_plat, 2)} à {_t35}, et seules les fausses boîtes changent sur cette plage. Au seuil de
+    {_t}, il en trouve {_vp[_i] - _vp[_j]} de plus pour {_fp[_i] - _fp[_j]} fausses boîtes de plus (second graphique
+    de cette étape). La précision tombe alors de {_taux(_b35["precision"])} à {_taux(_b["precision"])}, et le rappel
+    monte de {_taux(_b35["rappel"])} à {_taux(_b["rappel"])}, avec des intervalles tirés sur les images.
+
+    Le seuil de {_t} devient le moins cher de la grille dès qu'un oubli coûte plus de {_n(_s["equilibre_boites"])}
+    fausses boîtes, ou plus de {_n(_s["equilibre_images"])} image en fausse alerte si je compte les images plutôt que
+    les boîtes. Sur un chantier, un oubli peut coûter un accident et une fausse alerte quelques secondes d'un
+    superviseur, un rapport bien au-delà de ces points d'équilibre. Au seuil de {_t}, {_b["alerte_sans"][0]} des
+    {_b["alerte_sans"][1]} images sans tête nue donnent une alerte, soit {_part(_b["alerte_sans"])}, contre
+    {_part(_b35["alerte_sans"])} au seuil de {_t35}. Le seuil bas coûte donc quelques vérifications par centaine
+    d'images, et il signale des ouvriers sans casque que le seuil haut laisse passer.
+
+    Même à {_t}, le rappel ne dépasse pas {_taux(_b["rappel"])}, parce que les têtes nues manquées sont surtout
+    petites dans l'image. Aucune des {_b35["tailles"]["moins de 8"][1]} têtes de moins de 8 pixels, une fois l'image
+    ramenée à 416 pixels, n'est trouvée à {_t35}, et {_b["tailles"]["moins de 8"][0]} le sont à {_t}, contre
+    {_b["tailles"]["32 et plus"][0]} des {_b["tailles"]["32 et plus"][1]} têtes de 32 pixels ou plus aux deux seuils
+    (second graphique de cette étape). Parmi les {_b["fn"]} têtes oubliées à {_t},
+    {_b["categories_oublis"]["jamais proposé"]} ne reçoivent aucune boîte de tête nue à un IoU de 0,1 ou plus, ni
+    aucune boîte d'une autre classe à un IoU de 0,3 ou plus, même au plancher de confiance de 0,01, si bien qu'aucun
+    seuil plus bas ne les rattraperait. Le seuil choisit parmi les têtes que le modèle voit, et il ne lui fait pas voir
+    celles qui sont trop petites pour lui.
+
+    Le seuil de {_n(_g[_f1.index(max(_f1))], 2)}, où le F1 de `no_helmet` atteint son maximum de {_n(max(_f1), 3)}
+    sur le premier graphique de cette étape, conviendrait à un système où un oubli et une fausse alerte pèsent
+    autant, ce qui n'est pas le cas ici. Pour `helmet`, qui ne sert qu'à comparer le modèle à la baseline, je retiens
+    {_n(_s["helmet"], 2)}, le seuil de son meilleur F1 ({_n(_he, 3)}).
+
+    #### 2
+
+    Oui, à la marge d'erreur près. Au seuil de {_t}, le test donne une précision de {_taux(_T["precision"])} et un
+    rappel de {_taux(_T["rappel"])}, contre {_taux(_b["precision"])} et {_taux(_b["rappel"])} sur la courbe de
+    validation, avec des intervalles tirés sur les images. Le test dépasse la validation de
+    {_n(100 * (_T["precision"][0] - _b["precision"][0]))} points de précision et de
+    {_n(100 * (_T["rappel"][0] - _b["rappel"][0]))} points de rappel, et chacune de ses deux valeurs tombe dans
+    l'intervalle de la validation. Le seuil choisi sur la validation se comporte donc sur des images neuves comme la
+    courbe l'annonçait.
+
+    Le test contient {_nt} têtes nues sur {_T["alerte_avec"][1]} de ses {_T["images"]} images, contre {_nv} sur
+    {_b["alerte_avec"][1]} des {_b["images"]} images de validation. Les plans larges portent
+    {_pc(_T["familles"]["plan large"][1] / _nt)} % des têtes nues du test, contre
+    {_pc(_b["familles"]["plan large"][1] / _nv)} % en validation, si bien que les deux jeux mêlent les familles dans
+    les mêmes proportions. Les têtes de moins de 8 pixels, une fois l'image ramenée à 416 pixels, pèsent un peu
+    moins dans le test, avec {_pc(_T["tailles"]["moins de 8"][1] / _nt)} % de ses têtes nues contre
+    {_pc(_b["tailles"]["moins de 8"][1] / _nv)} % en validation. En appliquant à chaque taille de tête du test le
+    rappel mesuré pour cette taille sur la validation, j'attends un rappel de {_pc(_attendu)} %, à
+    {_n(100 * abs(_T["rappel"][0] - _attendu))} point du rappel mesuré. La part plus faible des petites têtes suffit
+    donc à rendre compte de l'écart de rappel entre les deux jeux, qui reste de toute façon bien en deçà de la marge
+    d'erreur de chacun.
+
+    La formule de l'énoncé donne au test un intervalle de {_ic(_T["rappel"][2])} pour le rappel, avec
+    n = tp + fn = {_nt} têtes, et de {_ic(_T["precision"][2])} pour la précision, avec
+    n = tp + fp = {_T["tp"] + _T["fp"]} boîtes. Elle traite chaque tête comme un tirage indépendant, mais les
+    {_nt} têtes nues du test se regroupent sur {_T["alerte_avec"][1]} images. Tiré sur les images, l'intervalle du
+    rappel est {_n(_largeur(_T["rappel"][1]) / _largeur(_T["rappel"][2]))} fois plus large que celui de la formule,
+    et celui de la précision est même un peu plus étroit, avec {_n(_points(_T["precision"][1]))} points
+    contre {_n(_points(_T["precision"][2]))}. Je connais donc le rappel du test à
+    {_n(50 * _largeur(_T["rappel"][1]), 0)} points près, et celui de la validation, avec ses {_nv} têtes, à
+    {_n(50 * _largeur(_b["rappel"][1]), 0)} points près. Des têtes réunies sur une même image apportent moins
+    d'information que le même nombre de têtes prises sur des images différentes, d'où cet intervalle plus large.
+
+    Ces valeurs du test viennent de la voie de cette étape, où la bibliothèque lit chaque image depuis son fichier et
+    prédit au plancher de confiance de 0,01, puis je garde les boîtes au-dessus du seuil. Une application qui reçoit
+    une photo à la fois l'ouvre elle-même et la prédit directement au seuil retenu. Par cette voie, la validation
+    donne une précision de {_taux(_a["precision"])} et un rappel de {_taux(_a["rappel"])}. Les deux voies trouvent
+    chacune {_a["tp"]} têtes nues sur la validation, et la seconde produit {_a["fp"]} fausses boîtes
+    contre {_b["fp"]}. Le score du test vaut donc pour une photo prédite seule à quelques fausses boîtes près, même si je
+    n'ai pas mesuré cette voie sur le test.
+
+    #### 3
+
+    Les erreurs du test sont surtout des têtes nues lointaines oubliées dans les plans larges. Sur les {_T["fn"]}
+    têtes oubliées au seuil de {_t}, {len(_ou_large)} se trouvent dans des plans larges, où le rappel n'atteint que
+    {_part(_T["familles"]["plan large"])}, contre {_part(_T["familles"]["plan rapproché"])} dans les plans
+    rapprochés. Les têtes oubliées des plans larges mesurent
+    {_n(float(np.median([_x["cote_416"] for _x in _ou_large])))} pixels de côté en médiane, une fois l'image ramenée
+    à 416 pixels, et le modèle ne trouve que {_T["tailles"]["moins de 8"][0]} des
+    {_T["tailles"]["moins de 8"][1]} têtes de moins de 8 pixels, soit {_part(_T["tailles"]["moins de 8"])}. À
+    l'inverse, aucune des {_T["tailles"]["32 et plus"][1]} têtes de 32 pixels ou plus n'est oubliée, et la plus
+    grande tête oubliée mesure {_n(max(_x["cote_416"] for _x in _ou))} pixels. Le modèle trouve donc presque toujours
+    une tête nue assez grande dans l'image, et il manque la plupart de celles des ouvriers éloignés.
+
+    Un seuil plus bas ne rattraperait qu'une petite part de ces oublis. Parmi les {_T["fn"]} têtes oubliées,
+    {_T["categories_oublis"]["jamais proposé"]}, dont {sum(_x["categorie"] == "jamais proposé" for _x in _ou_large)}
+    dans des plans larges, ne reçoivent aucune boîte
+    de tête nue à un IoU de 0,1 ou plus, ni aucune boîte d'une autre classe à un IoU de 0,3 ou plus, même au plancher
+    de confiance de 0,01. Pour les autres, {_T["categories_oublis"]["pris par une autre classe"]} sont recouvertes
+    par une boîte d'une autre classe, {_T["categories_oublis"]["mal placé"]} reçoivent une boîte de tête nue mal
+    placée, et {_T["categories_oublis"]["sous le seuil"]} seulement ont une boîte juste restée sous le seuil. Les
+    têtes jamais proposées mesurent {_mediane("jamais proposé")} pixels de côté en médiane, celles prises par une
+    autre classe {_mediane("pris par une autre classe")} et celles dont la boîte est mal placée
+    {_mediane("mal placé")}, contre {_mediane("sous le seuil")} pour les {_T["categories_oublis"]["sous le seuil"]}
+    restées sous le seuil. Ces oublis tiennent donc à la taille des têtes plutôt qu'au seuil.
+
+    Les {_T["fp"]} fausses boîtes tombent pour la plupart sur une vraie tête nue, puisque
+    {_T["categories"]["mal placée"]} d'entre elles touchent une tête nue annotée sans la recouvrir à un IoU de 0,5 ou
+    plus, ou doublent une tête déjà trouvée. Les autres tombent sur une tête casquée pour
+    {_T["categories"]["sur une autre tête"]} d'entre elles, sur une personne dont la tête n'est pas annotée pour
+    {_T["categories"]["sur une personne sans tête annotée"]}, et sur le fond pour {_T["categories"]["fond"]}
+    seulement. Les quatre fausses boîtes de plus haut score de la grille de cette étape, de confiance
+    {_n(min(_x["score"] for _x in _haut), 2)} à {_n(max(_x["score"] for _x in _haut), 2)}, sont toutes mal placées.
+    À l'échelle de l'image, l'alerte se déclenche sur {_T["alerte_avec"][0]} des {_T["alerte_avec"][1]} images qui
+    portent une tête nue, soit {_part(_T["alerte_avec"])}, dont {_T["juste"][0]} avec une boîte juste, et sur
+    {_T["alerte_sans"][0]} des {_T["alerte_sans"][1]} images sans tête nue, soit {_part(_T["alerte_sans"])}. Une
+    fausse boîte signale donc le plus souvent un vrai ouvrier sans casque mal cadré, et l'image déclenche malgré
+    tout une alerte fondée.
+
+    Les galeries de l'énoncé ne suffisent pas à décrire ces erreurs. Elles montrent, au curseur réglé à {_t} sur
+    `no_helmet`, les trois premières images par ordre de nom qui ont un oubli puis les trois premières qui ont une
+    fausse alerte, soit {len(set(_io) | set(_if))} images dont {len(set(_io) & set(_if))} reviennent, en petites
+    vignettes, toutes des plans larges, où les têtes lointaines restent presque invisibles. La grille de cette étape
+    agrandit à la place les quatre plus grandes têtes oubliées et les quatre fausses boîtes de plus haut score,
+    choisies par une règle fixée avant la mesure. Ces quatre têtes oubliées mesurent de
+    {_n(min(_x["cote_416"] for _x in _grands))} à {_n(max(_x["cote_416"] for _x in _grands))} pixels et viennent de
+    plans rapprochés pour {sum(_x["famille"] == "plan rapproché" for _x in _grands)} d'entre elles, et
+    {sum(_x["categorie"] == "sous le seuil" for _x in _grands)} sont restées sous le seuil quand
+    {sum(_x["categorie"] == "pris par une autre classe" for _x in _grands)} ont été prises par une boîte d'une autre
+    classe. Ce sont donc les rares oublis des grandes têtes, loin de l'oubli typique d'une tête lointaine, et je
+    décris les erreurs par les comptes faits sur les {_T["images"]} images du test.
     """)
     return
 
@@ -2415,16 +2873,229 @@ def _(bouton_seg, images_val, mo, modele_fourni, np, time, torch, tp):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(Image, torch, tp):
+    def masque_personnes(deeplab, rgb):
+        """Je passe l'image RGB à DeepLab comme la cellule de l'enseignant, normalisée et sans gradient, et je renvoie
+        le masque booléen de ses pixels de classe 15, la personne."""
+        from torchvision import transforms
+
+        transfo = transforms.Compose([transforms.ToTensor(), transforms.Normalize(tp.MOYENNE, tp.ECART)])
+        with torch.no_grad():
+            return deeplab(transfo(Image.fromarray(rgb))[None])["out"][0].argmax(0).numpy() == 15
+
+    return (masque_personnes,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    bouton_seg,
+    cv2,
+    images_val,
+    intervalle_exact,
+    masque_personnes,
+    mediane_ms,
+    mo,
+    modele_fourni,
+    np,
+    tp,
+):
+    # Je compte les personnes des 100 images de validation avec YOLO, DeepLab et SAM, puis je chronomètre les trois modèles.
+    from scipy.stats import binomtest as _binom
+    from torch.utils.flop_counter import FlopCounterMode as _Operations
+
+    mo.stop(not tp.lance(bouton_seg), mo.md("Mon comptage attend le bouton de la segmentation."))
+    _deeplab, _sam = tp.charger_deeplab(), tp.charger_sam()
+    _k = tp.PPE_CLASSES.index("Person")
+    _sortie = dict(project=str(tp.SORTIES / "yolo"), name="comptage_s8", exist_ok=True)
+    _yolo = lambda _pil: modele_fourni.predict(_pil, conf=0.3, imgsz=416, classes=[_k], verbose=False, **_sortie)[0].boxes
+    _segmenter = lambda _pil, _b: _sam(_pil, bboxes=_b.tolist(), verbose=False, **_sortie)[0].masks.data.numpy()
+    _comptes, _personnes = [], []
+    for _p in images_val:
+        _rgb = tp.lire_image_rgb(_p, cote_max=640)
+        _pil = Image.fromarray(_rgb)
+        _masque = masque_personnes(_deeplab, _rgb)
+        _regions = cv2.connectedComponents(_masque.astype(np.uint8), connectivity=8)[0] - 1  # sans le fond
+        _r = _yolo(_pil)
+        _boites, _scores = _r.xyxy.numpy(), _r.conf.numpy()
+        _masques = len(_segmenter(_pil, _boites)) if len(_boites) else 0
+        _vb, _vc = tp.lire_annotations(_p)
+        _vraies = np.asarray(_vb, float)[_vc == _k]
+        _libres = list(range(len(_vraies)))
+        for _b in _boites[np.argsort(-_scores)]:
+            _j = max(_libres, key=lambda _j: iou(_b, _vraies[_j]), default=None)
+            if _j is not None and iou(_b, _vraies[_j]) >= 0.5:
+                _libres.remove(_j)
+        for _j, _v in enumerate(_vraies):
+            _x1, _y1 = max(0, int(round(_v[0]))), max(0, int(round(_v[1])))
+            _x2, _y2 = min(_masque.shape[1], int(round(_v[2]))), min(_masque.shape[0], int(round(_v[3])))
+            _vu = _x2 > _x1 and _y2 > _y1 and _masque[_y1:_y2, _x1:_x2].mean() >= 0.25  # un quart de la boîte
+            _personnes.append((float(np.sqrt((_v[2] - _v[0]) * (_v[3] - _v[1]))), _j not in _libres, bool(_vu)))
+        _comptes.append((len(_vraies), len(_boites), _regions, _masques))
+    _comptes, _personnes = np.array(_comptes), np.array(_personnes)
+
+    def _exacts(_garder):
+        _y, _d = (_comptes[:, 1] == _comptes[:, 0])[_garder], (_comptes[:, 2] == _comptes[:, 0])[_garder]
+        _seul_y, _seul_d = int((_y & ~_d).sum()), int((_d & ~_y).sum())
+        return {"images": int(_garder.sum()),
+                "yolo": (int(_y.sum()), intervalle_exact(int(_y.sum()), int(_garder.sum()))),
+                "deeplab": (int(_d.sum()), intervalle_exact(int(_d.sum()), int(_garder.sum()))),
+                "sam": int((_comptes[:, 3] == _comptes[:, 0])[_garder].sum()),
+                "mcnemar": (_seul_y, _seul_d, float(_binom(_seul_y, _seul_y + _seul_d).pvalue) if _seul_y + _seul_d else 1.0)}
+
+    _tailles = {}
+    for _nom, _bas, _haut in [("moins de 32", 0, 32), ("32 à 96", 32, 96), ("96 et plus", 96, np.inf)]:
+        _g = (_personnes[:, 0] >= _bas) & (_personnes[:, 0] < _haut)
+        _tailles[_nom] = {"personnes": int(_g.sum()), "yolo": int(_personnes[_g, 1].sum()), "deeplab": int(_personnes[_g, 2].sum())}
+
+    _temps, _operations = {"DeepLab": [], "YOLO": [], "SAM": []}, {"DeepLab": [], "YOLO": [], "SAM": []}
+    for _i in (30, 48, 10):
+        _rgb = tp.lire_image_rgb(images_val[_i], cote_max=640)
+        _pil = Image.fromarray(_rgb)
+        _b = _yolo(_pil).xyxy.numpy()
+        for _nom, _f in [("DeepLab", lambda: masque_personnes(_deeplab, _rgb)), ("YOLO", lambda: _yolo(_pil)),
+                         ("SAM", lambda: _segmenter(_pil, _b))]:
+            _ms, _threads = mediane_ms(_f)
+            with _Operations(display=False) as _compteur:
+                _f()
+            _temps[_nom].append(_ms)
+            _operations[_nom].append((_compteur.get_total_flops() / 1e9, _rgb.shape[:2], len(_b)))
+    with _Operations(display=False) as _compteur:
+        _yolo(Image.new("RGB", (416, 416)))
+    comptage_s8 = {
+        "comptes": _comptes, "personnes": len(_personnes), "toutes": _exacts(_comptes[:, 0] >= 0),
+        "plusieurs": _exacts(_comptes[:, 0] >= 2), "tailles": _tailles, "temps": _temps, "operations": _operations,
+        "yolo_carre": _compteur.get_total_flops() / 1e9, "threads": _threads,
+        "yolo_puis_sam": [_y + _s for _y, _s in zip(_temps["YOLO"], _temps["SAM"])],
+    }
+    return (comptage_s8,)
+
+
+@app.cell(hide_code=True)
+def _(comptage_s8, mo, np, plt):
+    # Je trace les images comptées exactement par chaque méthode, puis les personnes trouvées ou vues par taille.
+    _fig, (_ax, _ax2) = plt.subplots(1, 2, figsize=(11, 3.8))
+    _groupes = [("toutes", "toutes les images"), ("plusieurs", "deux personnes ou plus")]
+    _x = np.arange(len(_groupes))
+    for _d, (_cle, _nom, _couleur) in zip((-0.2, 0.2), [("yolo", "YOLO", "tab:blue"), ("deeplab", "régions de DeepLab", "tab:orange")]):
+        _k = np.array([comptage_s8[_g][_cle][0] for _g, _ in _groupes])
+        _n = np.array([comptage_s8[_g]["images"] for _g, _ in _groupes])
+        _ic = np.array([comptage_s8[_g][_cle][1] for _g, _ in _groupes])
+        _ax.bar(_x + _d, 100 * _k / _n, 0.4, color=_couleur, yerr=100 * np.abs(_ic.T - _k / _n), capsize=2, label=_nom)
+        for _xi, _ki, _ni in zip(_x + _d, _k, _n):
+            _ax.text(_xi, 2, f"{_ki}/{_ni}", ha="center", fontsize=7)
+    _ax.set_xticks(_x, [_t for _, _t in _groupes], fontsize=8)
+    _ax.set_ylabel("images comptées exactement (%)")
+    _ax.set_ylim(0, 100)
+    _ax.legend(fontsize=8, loc="upper right")
+    _ax.set_title("Images dont le nombre de personnes est exact", fontsize=10)
+    _tailles = list(comptage_s8["tailles"])
+    _x = np.arange(len(_tailles))
+    for _d, (_cle, _nom, _couleur) in zip((-0.2, 0.2), [("yolo", "trouvées par YOLO", "tab:blue"), ("deeplab", "vues par DeepLab", "tab:orange")]):
+        _k = np.array([comptage_s8["tailles"][_t][_cle] for _t in _tailles])
+        _n = np.array([comptage_s8["tailles"][_t]["personnes"] for _t in _tailles])
+        _ax2.bar(_x + _d, 100 * _k / _n, 0.4, color=_couleur, label=_nom)
+        for _xi, _ki, _ni in zip(_x + _d, _k, _n):
+            _ax2.text(_xi, 2, f"{_ki}/{_ni}", ha="center", fontsize=7)
+    _ax2.set_xticks(_x, [f"{_t} px" for _t in _tailles], fontsize=8)
+    _ax2.set_xlabel("côté de la personne annotée, en pixels de l'image")
+    _ax2.set_ylabel("personnes (%)")
+    _ax2.set_ylim(0, 105)
+    _ax2.legend(fontsize=8, loc="upper left")
+    _ax2.set_title("Personnes trouvées ou vues, par taille", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        f"Je compare sur les {comptage_s8['toutes']['images']} images de validation le nombre de personnes annotées au "
+        "nombre de boîtes Person de YOLO au seuil 0,3 et au nombre de régions du masque de DeepLab, deux pixels voisins "
+        "en diagonale comptant dans la même région. À gauche, les barres d'erreur donnent l'intervalle exact. À droite, une "
+        "personne est trouvée par YOLO quand une de ses boîtes la recouvre avec une IoU d'au moins 0,5, et vue par DeepLab "
+        "quand au moins un quart de sa boîte tombe dans le masque.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Questions** : quelle approche permet de compter les personnes ? Laquelle est la plus rapide ?
     Dans quel cas utiliseriez-vous chacune ?
     """)
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
-    **Votre réponse :** ...
+@app.cell(hide_code=True)
+def _(comptage_s8, mo, np):
+    # J'insère dans ma réponse les comptages, les temps et les opérations des trois modèles.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _ic = lambda ic, d=1: f"{_pc(ic[0], d)} à {_pc(ic[1], d)} %"
+    _x = comptage_s8
+    _toutes, _plus = _x["toutes"], _x["plusieurs"]
+    _part = lambda g, cle: f"{_pc(g[cle][0] / g['images'])} % ({_ic(g[cle][1])})"
+    _ms = {_nom: float(np.median(_v)) for _nom, _v in _x["temps"].items()}
+    _op = {_nom: _v[0][0] for _nom, _v in _x["operations"].items()}
+    (_s1, _, _k1), (_s2, _, _k2) = _x["operations"]["SAM"][0], _x["operations"]["SAM"][2]
+    _par_boite = (_s2 - _s1) / (_k2 - _k1)  # deux images de boîtes différentes
+    _petites, _grandes = _x["tailles"]["moins de 32"], _x["tailles"]["96 et plus"]
+    _vraies, _boites, _regions = _x["comptes"][:, 0], _x["comptes"][:, 1], _x["comptes"][:, 2]
+    _sam1 = _s1 - (_k1 - 1) * _par_boite  # opérations pour une boîte
+    mo.md(f"""
+    **Votre réponse :**
+
+    YOLO puis SAM est l'approche qui compte les personnes, et il le doit à son étage YOLO. DeepLab ne compte qu'à
+    travers les régions séparées de son masque, ce qui échoue dès que deux personnes se touchent, puisqu'il range
+    toutes les personnes dans une seule classe. DeepLab est le plus rapide des deux, avec {_n(_ms["DeepLab"], 0)} ms
+    par image contre {_n(float(np.median(_x["yolo_puis_sam"])), 0)} ms pour YOLO puis SAM, en médiane sur les trois
+    images de la cellule, sur le processeur de mon Mac avec {_x["threads"]} threads. YOLO seul ne prend que
+    {_n(_ms["YOLO"])} ms. Compter coûte donc bien moins cher que segmenter, dès que les masques ne sont pas
+    nécessaires.
+
+    Sur les {_toutes["images"]} images de validation, YOLO compte exactement les personnes de
+    {_toutes["yolo"][0]} images, soit {_part(_toutes, "yolo")}, et les régions du masque de DeepLab celles de
+    {_toutes["deeplab"][0]}, soit {_part(_toutes, "deeplab")}. Le test apparié de McNemar confirme l'écart, avec
+    {_toutes["mcnemar"][0]} images comptées par YOLO seul contre {_toutes["mcnemar"][1]} par DeepLab seul
+    (p = {_n(_toutes["mcnemar"][2], 4)}). Sur les {_plus["images"]} images de deux personnes ou plus, YOLO en compte
+    {_plus["yolo"][0]} exactement, soit {_part(_plus, "yolo")}, et DeepLab {_plus["deeplab"][0]}, soit
+    {_part(_plus, "deeplab")} (panneau de gauche du graphique de cette étape). YOLO compte donc juste bien plus souvent
+    que DeepLab, et tous deux se trompent plus souvent quand les ouvriers sont plusieurs. SAM compte juste sur
+    {_toutes["sam"]} images, autant que YOLO, puisqu'il rend un masque par boîte reçue et dessine donc les personnes
+    que YOLO a trouvées.
+
+    SAM prend à lui seul {_n(_ms["SAM"] / _ms["YOLO"], 0)} fois le temps de YOLO, mais seulement
+    {_n(_ms["SAM"] / _ms["DeepLab"])} fois celui de DeepLab, alors qu'il demande {_n(_sam1 / _op["DeepLab"])} fois
+    plus d'opérations que DeepLab. Il compte {_n(_sam1)} milliards d'opérations pour une boîte et {_n(_par_boite)} de
+    plus par boîte, contre {_n(_op["DeepLab"])} pour DeepLab à la taille de l'image et {_n(_op["YOLO"])} pour YOLO. Ce
+    nombre vient sans doute de la version agrandie de chaque image que reçoit son encodeur, ce que je n'ai pas mesuré
+    à part. Sur le processeur de mon Mac, le temps croît donc bien moins vite que le nombre d'opérations, qui ne suffit
+    pas à prédire la durée d'un modèle.
+
+    Les deux méthodes manquent les personnes petites dans l'image. Sur les {_petites["personnes"]} personnes de moins
+    de 32 pixels, YOLO en trouve {_petites["yolo"]} et DeepLab en voit {_petites["deeplab"]}, alors que YOLO en trouve
+    {_grandes["yolo"]} et DeepLab en voit {_grandes["deeplab"]} des {_grandes["personnes"]} personnes de 96 pixels ou
+    plus (panneau de droite du graphique de cette étape). Le compte de YOLO est trop bas sur
+    {int((_boites < _vraies).sum())} images et trop haut sur {int((_boites > _vraies).sum())}, ce qui s'accorde avec
+    ces personnes manquées. Celui de DeepLab se trompe dans les deux sens, trop haut sur
+    {int((_regions > _vraies).sum())} images et trop bas sur {int((_regions < _vraies).sum())}, parce qu'une personne
+    peut se couper en plusieurs régions de son masque et que deux personnes qui se touchent n'en font qu'une. Aucun des
+    deux comptes n'est donc fiable sur un chantier où les ouvriers sont petits dans l'image.
+
+    J'utiliserais DeepLab pour mesurer la part d'une zone occupée par des personnes, quand leur nombre importe peu, et
+    YOLO pour compter les personnes et déclencher une alerte, puisqu'il compte aussi juste que YOLO puis SAM et qu'il
+    est le plus rapide des trois modèles. YOLO puis SAM sert à pré-annoter des masques hors ligne, où son temps ne gêne pas. Un masque par
+    personne permet alors d'entraîner un modèle de segmentation d'instances sans dessiner chaque contour à la main.
     """)
     return
 
@@ -2468,6 +3139,87 @@ def _(Image, app_conf, app_fichier, app_iou, mo, modele_fourni, tp):
         mo.md(f"Détections : {_resume}"),
     ])
     return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    famille,
+    images_val,
+    intervalle_exact,
+    intervalle_images,
+    mediane_ms,
+    modele_fourni,
+    np,
+    seuils_s7,
+    torch,
+    tp,
+    verites_val,
+):
+    # Je fais passer les 100 images de validation par le chemin de l'application au seuil retenu, droites puis tournées.
+    _seuil = seuils_s7["no_helmet"]
+    _nh, _he = tp.PPE_CLASSES.index("no_helmet"), tp.PPE_CLASSES.index("helmet")
+    _sens = {
+        "droite": (None, lambda b, w, h: b),
+        "quart antihoraire": (Image.ROTATE_90, lambda b, w, h: np.stack([b[:, 1], w - b[:, 2], b[:, 3], w - b[:, 0]], 1)),
+        "quart horaire": (Image.ROTATE_270, lambda b, w, h: np.stack([h - b[:, 3], b[:, 0], h - b[:, 1], b[:, 2]], 1)),
+        "à l'envers": (Image.ROTATE_180, lambda b, w, h: np.stack([w - b[:, 2], h - b[:, 3], w - b[:, 0], h - b[:, 1]], 1)),
+    }
+    _images = [Image.open(_p).convert("RGB") for _p in images_val]
+    _predire = lambda _img: modele_fourni.predict(_img, conf=_seuil, iou=0.7, imgsz=416, verbose=False,
+                                                 project=str(tp.SORTIES / "yolo"), name="application_s9", exist_ok=True)[0].boxes
+    _avec = np.array([(_vc == _nh).any() for _, _vc in verites_val])
+    _fam = np.array([famille(_p) for _p in images_val])
+    _part = lambda _a, _g: (int(_a[_g].sum()), int(_g.sum()), intervalle_exact(int(_a[_g].sum()), int(_g.sum())))
+    _par_sens = {}
+    for _nom, (_t, _tourner) in _sens.items():
+        _alertes, _justes, _c_nh, _c_he = [], [], [], []
+        for _img, (_vb, _vc) in zip(_images, verites_val):
+            _r = _predire(_img if _t is None else _img.transpose(_t))
+            _b, _s, _c = _r.xyxy.numpy(), _r.conf.numpy(), _r.cls.numpy().astype(int)
+            _vt = _tourner(np.asarray(_vb, float).reshape(-1, 4), *_img.size)  # annotations tournées aussi
+            _e = evaluer_detections([(b, s) for b, s, c in zip(_b, _s, _c) if c == _nh], list(_vt[_vc == _nh]))
+            _ec = evaluer_detections([(b, s) for b, s, c in zip(_b, _s, _c) if c == _he], list(_vt[_vc == _he]))
+            _alertes.append(bool((_c == _nh).any()))
+            _justes.append(_e["tp"] > 0)
+            _c_nh.append((_e["tp"], _e["fp"], _e["fn"]))
+            _c_he.append((_ec["tp"], _ec["fp"], _ec["fn"]))
+        _alertes, _justes, _c_nh, _c_he = np.array(_alertes), np.array(_justes), np.array(_c_nh), np.array(_c_he)
+        _vp, _fp, _fn = _c_nh.sum(0)
+        _par_sens[_nom] = {
+            "alerte_avec": _part(_alertes, _avec), "alerte_sans": _part(_alertes, ~_avec), "juste": _part(_justes, _avec),
+            "familles": {_f: {"avec": _part(_alertes, _avec & (_fam == _f)), "sans": _part(_alertes, ~_avec & (_fam == _f))}
+                         for _f in ("plan large", "plan rapproché")},
+            "tp": int(_vp), "fp": int(_fp), "fn": int(_fn),
+            "precision": (_vp / max(1, _vp + _fp), intervalle_images(_c_nh, "precision")),
+            "rappel": (_vp / max(1, _vp + _fn), intervalle_images(_c_nh, "rappel")),
+            "rappel_casque": (_c_he[:, 0].sum() / max(1, _c_he[:, 0].sum() + _c_he[:, 2].sum()), intervalle_images(_c_he, "rappel")),
+        }
+
+    _par_image = lambda: float(np.median([mediane_ms(lambda: _predire(_img))[0] for _img in _images]))
+    _avant = torch.get_num_threads()
+    _temps = {_avant: _par_image()}
+    try:
+        torch.set_num_threads(1)
+        _temps[1] = _par_image()
+    finally:
+        torch.set_num_threads(_avant)  # réglage global de torch
+    _lot = seuils_s7["bilans"]["no_helmet"]
+    application_s9 = {
+        "seuil": _seuil, "sens": _par_sens, "lot": {"precision": _lot["precision"], "rappel": _lot["rappel"]},
+        "temps": _temps,
+        "parametres": {_nom: sum(_q.numel() for _q in tp.charger_yolo(_nom).model.parameters())
+                       for _nom in ("tp2_yolov8n_ppe_20ep.pt", "yolov8n.pt")},
+    }
+    return (application_s9,)
 
 
 @app.cell(hide_code=True)
