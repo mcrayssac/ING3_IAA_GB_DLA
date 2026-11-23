@@ -241,8 +241,11 @@ def _(mo):
 @app.function
 def iou(boite_a, boite_b):
     """IoU entre deux boîtes [x1, y1, x2, y2]. Renvoie un float dans [0, 1]."""
-    # TODO 1
-    raise NotImplementedError("À compléter")
+    ax1, ay1, ax2, ay2 = map(float, boite_a)
+    bx1, by1, bx2, by2 = map(float, boite_b)
+    inter = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(0.0, min(ay2, by2) - max(ay1, by1))
+    union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    return inter / union if union > 0 else 0.0  # deux boîtes d'aire nulle
 
 
 @app.cell(hide_code=True)
@@ -277,8 +280,13 @@ def _(mo):
 def _(np):
     def nms(boites, scores, seuil_iou):
         """Non-Maximum Suppression. Renvoie la liste des indices conservés, par score décroissant."""
-        # TODO 2
-        raise NotImplementedError("À compléter")
+        restants = [int(i) for i in np.argsort(-np.asarray(scores), kind="stable")]  # ex aequo dans l'ordre
+        gardes = []
+        while restants:
+            i = restants.pop(0)
+            gardes.append(i)
+            restants = [j for j in restants if iou(boites[i], boites[j]) <= seuil_iou]
+        return gardes
     return (nms,)
 
 
@@ -383,16 +391,285 @@ def _(images_test, images_train, images_val, mo, np, plt, tp):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def famille(chemin):
+        """Je renvoie « plan large » pour une image dont le nom de fichier commence par source-, et « plan rapproché » sinon."""
+        return "plan large" if chemin.name.startswith("source-") else "plan rapproché"
+
+    return (famille,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def intervalle_exact(k, n):
+        """Je renvoie l'intervalle de Clopper-Pearson à 95 % de la part de k objets sur n."""
+        from scipy.stats import beta
+
+        if n == 0:
+            return 0.0, 1.0
+        bas = 0.0 if k == 0 else float(beta.ppf(0.025, k, n - k + 1))
+        haut = 1.0 if k == n else float(beta.ppf(0.975, k + 1, n - k))
+        return bas, haut
+
+    return (intervalle_exact,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def intervalle_images(comptes, mesure):
+        """Pour un tableau (images, 3) de vrais positifs, fausses alertes et oublis, je tire 2000 fois les images avec
+        remise et je renvoie les centiles 2,5 et 97,5 de la précision (mesure="precision") ou du rappel cumulés."""
+        comptes = np.asarray(comptes, float)[:, :3]
+        tirages = np.random.default_rng(0).integers(0, len(comptes), (2000, len(comptes)))
+        sommes = comptes[tirages].sum(1)
+        autre = sommes[:, 1] if mesure == "precision" else sommes[:, 2]
+        total = sommes[:, 0] + autre
+        taux = np.where(total > 0, sommes[:, 0] / np.maximum(total, 1), np.nan)
+        return tuple(float(v) for v in np.nanpercentile(taux, [2.5, 97.5]))
+
+    return (intervalle_images,)
+
+
+@app.cell(hide_code=True)
+def _(intervalle_exact, np):
+    def intervalle_part(parts):
+        """Pour un tableau (images, 2) d'objets retenus et d'objets par image, je tire 2000 fois les images avec remise
+        et je renvoie les centiles 2,5 et 97,5 de la part cumulée. Quand aucun objet ou tous les objets sont retenus, je
+        renvoie l'intervalle exact de Clopper-Pearson, que le tirage ne peut pas donner."""
+        parts = np.asarray(parts, float).reshape(-1, 2)
+        k, n = parts.sum(0)
+        if k == 0 or k == n:
+            return intervalle_exact(int(k), int(n))
+        tirages = np.random.default_rng(0).integers(0, len(parts), (2000, len(parts)))
+        sommes = parts[tirages].sum(1)
+        taux = np.where(sommes[:, 1] > 0, sommes[:, 0] / np.maximum(sommes[:, 1], 1), np.nan)
+        return tuple(float(v) for v in np.nanpercentile(taux, [2.5, 97.5]))
+
+    return (intervalle_part,)
+
+
+@app.cell(hide_code=True)
+def _(Image, famille, np, tp):
+    def table_boites(chemins):
+        """Pour chaque boîte annotée des images, je renvoie dans un dictionnaire de tableaux le numéro de son image, sa
+        classe, ses coins, son aire en % de l'image, son côté une fois l'image ramenée à 416 px et la famille de son image."""
+        lignes = {"image": [], "classe": [], "boite": [], "aire": [], "cote_416": [], "famille": []}
+        for i, p in enumerate(chemins):
+            boites, classes = tp.lire_annotations(p)
+            w, h = Image.open(p).size
+            for b, c in zip(np.asarray(boites, float), classes):
+                aire = (b[2] - b[0]) * (b[3] - b[1])
+                lignes["image"].append(i)
+                lignes["classe"].append(int(c))
+                lignes["boite"].append(b)
+                lignes["aire"].append(100 * aire / (w * h))
+                lignes["cote_416"].append(np.sqrt(aire) * 416 / max(w, h))
+                lignes["famille"].append(famille(p))
+        table = {k: np.array(v) for k, v in lignes.items()}
+        table["boite"] = table["boite"].reshape(-1, 4)
+        return table
+
+    return (table_boites,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def centre_dans(boite, cadre, part=1.0):
+        """Je renvoie vrai si le centre de la boîte tombe dans le cadre, ou dans sa partie haute quand part est
+        inférieur à 1 (part = 1/3 pour le tiers du haut)."""
+        cx, cy = (boite[0] + boite[2]) / 2, (boite[1] + boite[3]) / 2
+        return bool(cadre[0] <= cx <= cadre[2] and cadre[1] <= cy <= cadre[1] + part * (cadre[3] - cadre[1]))
+
+    return (centre_dans,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    centre_dans,
+    famille,
+    images_test,
+    images_train,
+    images_val,
+    intervalle_part,
+    np,
+    table_boites,
+    tp,
+):
+    # Je compte les boîtes par classe, par partie et par famille d'images, sur les seules annotations.
+    _parties = {"train": images_train, "val": images_val, "test": images_test}
+    boites_s3 = {_nom: table_boites(_chemins) for _nom, _chemins in _parties.items()}
+    _t, _nc, _ni = boites_s3["train"], len(tp.PPE_CLASSES), len(images_train)
+    _boites = np.bincount(_t["classe"], minlength=_nc)
+    _images = np.array([len(set(_t["image"][_t["classe"] == _k])) for _k in range(_nc)])
+    _parts = {_nom: np.bincount(_b["classe"], minlength=_nc) / len(_b["classe"]) for _nom, _b in boites_s3.items()}
+    _familles = {_nom: {_f: sum(famille(_p) == _f for _p in _c) for _f in ("plan large", "plan rapproché")}
+                 for _nom, _c in _parties.items()}
+    _mediane = {(_k, _f): float(np.median(_t["aire"][(_t["classe"] == _k) & (_t["famille"] == _f)]))
+                for _k in range(_nc) for _f in ("plan large", "plan rapproché")}
+    _par_image = lambda _retenus, _objets: np.stack([np.bincount(_t["image"][_retenus], minlength=_ni),
+                                                     np.bincount(_t["image"][_objets], minlength=_ni)], 1)
+    _casque = _t["classe"] == 0
+    _m = float(np.median(_t["aire"][_casque]))
+    _proches = _par_image(_casque & (_t["aire"] >= _m / 2) & (_t["aire"] <= 2 * _m), _casque)
+    _nh = _t["classe"] == 6
+    _nh_large = _nh & (_t["famille"] == "plan large")
+    _large = _par_image(_nh_large, _nh)
+    _sous_8 = _par_image(_nh_large & (_t["cote_416"] < 8), _nh_large)
+
+    _sans_yeux = {"plan large": np.zeros((_ni, 2), int), "plan rapproché": np.zeros((_ni, 2), int)}
+    _sans_tete = np.zeros((_ni, 2), int)
+    for _i, _p in enumerate(images_train):
+        _ici = _t["image"] == _i
+        _b, _c = _t["boite"][_ici], _t["classe"][_ici]
+        for _pb in _b[_c == 5]:
+            _sans_tete[_i, 1] += 1
+            _a_tete = any(centre_dans(_x, _pb) for _x in _b[(_c == 0) | (_c == 6)])
+            _a_yeux = any(centre_dans(_x, _pb) for _x in _b[(_c == 4) | (_c == 7)])
+            if _a_tete:
+                _sans_yeux[famille(_p)][_i, 1] += 1
+                _sans_yeux[famille(_p)][_i, 0] += not _a_yeux
+            else:
+                _sans_tete[_i, 0] += 1
+    _avec_ic = lambda _parts_image: (int(_parts_image[:, 0].sum()), int(_parts_image[:, 1].sum()), intervalle_part(_parts_image))
+
+    etiquettes_s3 = {
+        "boites": _boites, "images": _images, "n_images": _ni,
+        "rapport": float(_boites.max() / _boites.min()),
+        "ecart_parts": max(float(np.abs(_parts[_nom] - _parts["train"]).max()) for _nom in ("val", "test")),
+        "familles": _familles,
+        "boites_par_image": {_f: float((_t["famille"] == _f).sum() / _familles["train"][_f]) for _f in ("plan large", "plan rapproché")},
+        "mediane": _mediane,
+        "proches": _avec_ic(_proches),
+        "nh_large": _avec_ic(_large),
+        "nh_cote": {_f: float(np.median(_t["cote_416"][_nh & (_t["famille"] == _f)])) for _f in ("plan large", "plan rapproché")},
+        "nh_sous_8": _avec_ic(_sous_8),
+        "sans_yeux": {_f: _avec_ic(_v) for _f, _v in _sans_yeux.items()},
+        "sans_tete": _avec_ic(_sans_tete),
+    }
+    return boites_s3, etiquettes_s3
+
+
+@app.cell(hide_code=True)
+def _(boites_s3, etiquettes_s3, mo, np, plt, tp):
+    # Je trace l'aire des boîtes d'entraînement par classe et par famille d'images.
+    _t = boites_s3["train"]
+    _fig, _ax = plt.subplots(figsize=(10, 3.6))
+    for _j, (_f, _couleur) in enumerate([("plan large", "tab:orange"), ("plan rapproché", "tab:blue")]):
+        _donnees = [_t["aire"][(_t["classe"] == _k) & (_t["famille"] == _f)] for _k in range(len(tp.PPE_CLASSES))]
+        _bp = _ax.boxplot(_donnees, positions=np.arange(len(_donnees)) * 3 + _j, widths=0.8, patch_artist=True,
+                          showfliers=False, medianprops={"color": "black"})
+        for _boite in _bp["boxes"]:
+            _boite.set_facecolor(_couleur)
+            _boite.set_alpha(0.6)
+        _ax.plot([], [], "s", color=_couleur, alpha=0.6, label=_f)
+    _medianes = [np.median(_t["aire"][_t["classe"] == _k]) for _k in range(len(tp.PPE_CLASSES))]
+    _ax.plot(np.arange(len(_medianes)) * 3 + 0.5, _medianes, "kD", ms=5, label="médiane de toute la classe")
+    _ax.set_yscale("log")
+    _ax.set_xticks(np.arange(len(tp.PPE_CLASSES)) * 3 + 0.5, tp.PPE_CLASSES, rotation=45, fontsize=8)
+    _ax.set_ylabel("aire de la boîte (% de l'image)")
+    _ax.set_title("Aire des boîtes d'entraînement, par classe et par famille d'images", fontsize=10, pad=24)
+    _ax.legend(fontsize=8, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False)
+    _fig.tight_layout()
+    _cote = f"{etiquettes_s3['nh_cote']['plan large']:.1f}".replace(".", ",")
+    mo.vstack([_fig, mo.md(
+        "Je range chaque image dans une famille d'après le nom de son fichier, « plan large » quand il commence par "
+        "source- et « plan rapproché » sinon. Chaque boîte à moustaches couvre la moitié centrale des boîtes de la classe "
+        f"dans la famille, et le losange marque la médiane de toute la classe, celle du deuxième graphique de cette étape. "
+        f"Dans les plans larges, une boîte no_helmet mesure {_cote} pixels de côté en médiane une fois l'image ramenée à 416 px.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Question** : les classes sont-elles équilibrées ? Laquelle risque d'être la plus mal détectée, et pourquoi
     est-ce embêtant pour un système de sécurité ?
     """)
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
-    **Votre réponse :** ...
+@app.cell(hide_code=True)
+def _(etiquettes_s3, mo, tp):
+    # J'insère dans ma réponse les chiffres calculés sur les annotations.
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _ic = lambda ic, d=1: f"{_pc(ic[0], d)} à {_pc(ic[1], d)} %"
+    _e = lambda v: f"{int(v):,}".replace(",", " ")
+    _x = etiquettes_s3
+    _k = {_nom: _i for _i, _nom in enumerate(tp.PPE_CLASSES)}
+    _med = lambda nom, f, d: _n(_x["mediane"][_k[nom], f], d)
+    _part = lambda cle: f"{_pc(_x[cle][0] / _x[cle][1])} % ({_ic(_x[cle][2])})"
+    _mx, _mn = int(_x["boites"].argmax()), int(_x["boites"].argmin())
+    _rare = int(_x["images"].argmin())
+    _large, _proche = _x["sans_yeux"]["plan large"], _x["sans_yeux"]["plan rapproché"]
+    mo.md(f"""
+    **Votre réponse :**
+
+    #### 1
+
+    Non. Sur les images d'entraînement, la classe `{tp.PPE_CLASSES[_mx]}` compte {_e(_x["boites"][_mx])} boîtes et
+    `{tp.PPE_CLASSES[_mn]}` {_e(_x["boites"][_mn])}, soit {_n(_x["rapport"])} fois moins (premier graphique de cette
+    étape).
+
+    Compter les images plutôt que les boîtes change l'ordre, puisque `Person` apparaît dans
+    {_e(_x["images"][_k["Person"]])} des {_e(_x["n_images"])} images et `{tp.PPE_CLASSES[_rare]}` dans
+    {_e(_x["images"][_rare])} seulement, la classe la plus rare, juste devant `no_goggle` avec ses
+    {_e(_x["images"][_k["no_goggle"]])} images. Les parts de boîtes de la validation et du test s'écartent d'au plus
+    {_pc(_x["ecart_parts"])} point de celles de l'entraînement, si bien que la validation garde le même déséquilibre.
+
+    #### 2
+
+    `no_goggle`, parce qu'elle a le moins de boîtes et que ses boîtes restent minuscules dans les deux familles
+    d'images, {_med("no_goggle", "plan large", 3)} % de l'image en médiane dans les plans larges et
+    {_med("no_goggle", "plan rapproché", 3)} % dans les plans rapprochés. `no_helmet`, à l'inverse, n'est minuscule que
+    dans les plans larges.
+
+    Le jeu mêle en effet deux familles d'images, que je distingue par le nom de leurs fichiers. Les plans larges
+    ({_e(_x["familles"]["train"]["plan large"])} images d'entraînement) portent {_n(_x["boites_par_image"]["plan large"])}
+    boîtes par image, contre {_n(_x["boites_par_image"]["plan rapproché"])} pour les plans rapprochés, et un casque y
+    couvre {_med("helmet", "plan large", 3)} % de l'image en médiane, contre {_med("helmet", "plan rapproché", 2)} %. La
+    médiane unique par classe du deuxième graphique décrit donc mal les boîtes réelles, puisque seuls
+    {_part("proches")} des casques tombent à moins d'un facteur 2 d'elle (troisième graphique de cette étape).
+
+    La rareté seule ne désigne pas la classe la plus menacée. `forklift` est aussi rare en images, mais ses boîtes
+    couvrent {_med("forklift", "plan large", 1)} % de l'image en médiane même dans les plans larges, et j'attends que sa
+    taille la protège plus que sa rareté ne la menace.
+
+    Les annotations ajoutent un biais. Dans les plans larges, {_pc(_large[0] / _large[1])} % ({_ic(_large[2])}) des
+    personnes qui portent une étiquette de tête n'ont aucune étiquette d'yeux, contre {_pc(_proche[0] / _proche[1])} %
+    ({_ic(_proche[2])}) dans les plans rapprochés. La rareté de `no_goggle` semble donc tenir aux visages annotés autant
+    qu'aux lunettes absentes, sans que les annotations permettent de séparer les deux.
+
+    #### 3
+
+    Parce qu'une absence manquée est un ouvrier sans équipement et sans alerte. Pour un système de sécurité, ce faux
+    négatif est l'erreur grave, alors qu'une fausse alerte ne coûte qu'une vérification.
+
+    Le même risque touche `no_helmet`, la classe qui compte le plus pour la sécurité d'un chantier, puisque
+    {_part("nh_large")} de ses boîtes d'entraînement sont dans les plans larges. Une fois l'image ramenée aux 416 px du
+    TD, elles y mesurent {_n(_x["nh_cote"]["plan large"])} pixels de côté en médiane, et {_part("nh_sous_8")} d'entre
+    elles moins de 8 pixels, le pas de la grille la plus fine de YOLOv8 vu à l'étape 1.2. Un détecteur risque donc d'en
+    manquer la plupart.
+
+    Une moyenne sur toutes les classes ou sur toutes les images cacherait un tel échec, si bien qu'un tel système se
+    juge sur le rappel des absences, pour chaque sorte de prise de vue. Enfin, {_e(_x["sans_tete"][0])} des
+    {_e(_x["sans_tete"][1])} personnes, soit {_part("sans_tete")}, ne portent ni `helmet` ni `no_helmet`. Comme une absence
+    n'est annotée que si la tête est visible, certaines ont sans doute la tête cachée et d'autres une tête nue oubliée,
+    et les annotations ne disent pas lesquelles.
     """)
     return
 
