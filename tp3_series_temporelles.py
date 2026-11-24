@@ -223,6 +223,162 @@ def _(ett, mo, plt):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def intervalle_blocs(statistique, n, taille_bloc):
+        """Je découpe les n indices en blocs consécutifs de taille_bloc, je tire 2 000 fois autant de blocs avec remise,
+        je recalcule la statistique sur les indices réunis de chaque tirage et je renvoie ses centiles 2,5 et 97,5."""
+        blocs = [np.arange(debut, min(debut + taille_bloc, n)) for debut in range(0, n, taille_bloc)]
+        tirages = np.random.default_rng(0).integers(0, len(blocs), (2000, len(blocs)))
+        valeurs = [statistique(np.concatenate([blocs[j] for j in tirage])) for tirage in tirages]
+        return tuple(float(v) for v in np.percentile(valeurs, [2.5, 97.5]))
+    return (intervalle_blocs,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def nombre_fr(valeur, decimales=2):
+        """Je renvoie le nombre écrit à la française, avec une virgule et le nombre de décimales demandé."""
+        return f"{valeur:.{decimales}f}".replace(".", ",").replace("-", "−")
+    return (nombre_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def intervalle_fr(triplet, decimales=2):
+        """Je renvoie une valeur suivie de son intervalle entre parenthèses, à partir du triplet (valeur, bas, haut)."""
+        valeur, bas, haut = triplet
+        return f"{nombre_fr(valeur, decimales)} ({nombre_fr(bas, decimales)} à {nombre_fr(haut, decimales)})"
+    return (intervalle_fr,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def entier_fr(valeur):
+        """Je renvoie l'entier avec une espace fine entre les milliers."""
+        return f"{int(valeur):,}".replace(",", "\u202f")
+    return (entier_fr,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(X_te, X_tr, X_va, ett, intervalle_blocs, np, serie_te, serie_va):
+    # Je mesure le niveau, les cycles et la nouveauté du test sur le découpage du TODO 1
+    _ot, _hufl = ett["OT"].to_numpy(float), ett["HUFL"].to_numpy(float)
+    _dates, _heures = ett["date"], ett["date"].dt.hour.to_numpy()
+    _bornes = {"entraînement": (0, 8640), "validation": (8640, 11520), "test": (11520, 14400), "reste": (14400, len(ett))}
+    _trois = list(_bornes.items())[:3]
+
+    def _profil(x, heures):
+        return np.bincount(heures, weights=x, minlength=24) / np.bincount(heures, minlength=24) - x.mean()
+
+    def _part(x, groupes):
+        return float(sum((groupes == g).sum() * (x[groupes == g].mean() - x.mean()) ** 2 for g in np.unique(groupes))
+                     / ((x - x.mean()) ** 2).sum())
+
+    def _cycle(x, heures):
+        p = _profil(x, heures)
+        jours = x[:len(x) // 24 * 24].reshape(-1, 24)  # chaque période commence à minuit
+        return {"profil": p, "amplitude": float(np.ptp(p)), "pic": int(p.argmax()), "creux": int(p.argmin()),
+                "part brute": _part(x, heures),
+                "part dans la journée": _part((jours - jours.mean(1, keepdims=True)).ravel(), np.tile(np.arange(24), len(jours)))}
+
+    def _forme(x):
+        jours = x[:len(x) // 24 * 24].reshape(-1, 24)
+        plats = jours.std(1) == 0
+        r = np.array([np.nan if plats[j] or plats[j + 1] else np.corrcoef(jours[j], jours[j + 1])[0, 1] for j in range(len(jours) - 1)])
+        return {"corrélation": (float(np.nanmean(r)), *intervalle_blocs(lambda i: np.nanmean(r[i]), len(r), 7)),  # blocs de 7 jours
+                "paires": int((~np.isnan(r)).sum()), "jours figés": int(plats.sum())}
+
+    _jour = ett.groupby(_dates.dt.floor("D"))["OT"].mean()
+    _detendu = (_jour - _jour.rolling(7, center=True).mean()).dropna()
+    _v, _jsem = _detendu.to_numpy(), _detendu.index.dayofweek.to_numpy()
+    _part_semaine = _part(_v, _jsem)
+    _rng = np.random.default_rng(0)
+    _melanges = [_part(_v, _rng.permutation(_jsem)) for _ in range(2000)]
+    _moy_semaine = np.array([_v[_jsem == j].mean() for j in range(7)])
+    _avant = ((_dates >= _dates.iloc[11520] - np.timedelta64(365, "D"))
+              & (_dates <= _dates.iloc[14399] - np.timedelta64(365, "D")))  # le test, un an avant
+    _m_tr, _m_avant, _m_te = _ot[:8640].mean(), _ot[_avant.to_numpy()].mean(), _ot[11520:14400].mean()
+    _mois = ett.groupby(_dates.dt.to_period("M"))["OT"].mean().to_numpy()
+    _p5 = np.percentile(_ot[:8640], 5)
+    _nouvelles = int((X_te.mean(1) < X_tr.mean(1).min()).sum())
+    explo_s2 = {
+        "périodes": {_n: (_dates.iloc[_a], _dates.iloc[_b - 1], _b - _a) for _n, (_a, _b) in _bornes.items()},
+        "moyenne OT": {_n: (float(_ot[_a:_b].mean()), *intervalle_blocs(lambda i: _ot[_a:_b][i].mean(), _b - _a, 168))
+                       for _n, (_a, _b) in _trois},
+        "écart-type OT": {_n: float(_ot[_a:_b].std()) for _n, (_a, _b) in _trois},
+        "test normalisé": (float(serie_te[:, -1].mean()), float(serie_te[:, -1].std())),
+        "validation normalisée": float(serie_va[:, -1].mean()),
+        "charges test normalisées": dict(zip(ett.columns[1:7], serie_te[:, :6].mean(0).astype(float))),
+        "mensuel": {"1re année": _mois[:12], "2e année": _mois[12:24]},
+        "écart": {"total": _m_te - _m_tr, "un an avant": _m_avant, "saison": _m_avant - _m_tr, "année": _m_te - _m_avant,
+                  "période un an avant": (_dates[_avant].iloc[0], _dates[_avant].iloc[-1])},
+        "cycle": {"tout": _cycle(_ot, _heures), **{_n: _cycle(_ot[_a:_b], _heures[_a:_b]) for _n, (_a, _b) in _trois}},
+        "intervalle amplitude": intervalle_blocs(lambda i: np.ptp(_profil(_ot[i], _heures[i])), len(_ot), 168),
+        "cycle HUFL": _cycle(_hufl, _heures),
+        "forme": {"OT": _forme(_ot), "HUFL": _forme(_hufl)},
+        "semaine": {"part": _part_semaine, "intervalle": intervalle_blocs(lambda i: _part(_v[i], _jsem[i]), len(_v), 7),
+                    "p": (1 + sum(_m >= _part_semaine for _m in _melanges)) / 2001,
+                    "amplitude": float(np.ptp(_moy_semaine)), "jours": len(_v)},
+        "sous le 5e centile": (float(_p5), float((_ot[11520:14400] < _p5).mean())),
+        "fenêtres nouvelles": (_nouvelles, len(X_te), _nouvelles / len(X_te)),
+        "fenêtres sous la validation": (int((X_te.mean(1) < X_va.mean(1).min()).sum()), len(X_te)),
+    }
+    return (explo_s2,)
+
+
+@app.cell(hide_code=True)
+def _(explo_s2, mo, np, plt):
+    # Je trace le niveau mensuel de OT sur les deux années et son cycle journalier sur chaque période
+    _fig, (_g, _d) = plt.subplots(1, 2, figsize=(10, 3.6))
+
+    def _position(date):
+        return (date.month - 7) % 12 + (date.day - 1 + date.hour / 24) / date.days_in_month
+
+    _va, _te = explo_s2["périodes"]["validation"], explo_s2["périodes"]["test"]
+    _g.axvspan(_position(_va[0]), 12, color="tab:orange", alpha=0.15)
+    _g.axvspan(0, _position(_va[1]), color="tab:orange", alpha=0.15, label="validation")
+    _g.axvspan(_position(_te[0]), _position(_te[1]), color="tab:red", alpha=0.15, label="test")
+    _x = np.arange(12) + 0.5
+    _g.plot(_x, explo_s2["mensuel"]["1re année"], marker="o", color="tab:blue", label="juil. 2016 à juin 2017 (entraînement)")
+    _g.plot(_x, explo_s2["mensuel"]["2e année"], marker="o", color="tab:green", label="juil. 2017 à juin 2018")
+    _g.set_xticks(_x, ["juil.", "août", "sept.", "oct.", "nov.", "déc.", "janv.", "févr.", "mars", "avr.", "mai", "juin"], fontsize=7)
+    _g.set_xlabel("mois")
+    _g.set_ylabel("OT moyenne du mois (°C)")
+    _g.set_title("Niveau mensuel de OT, année par année", fontsize=9)
+    _g.legend(fontsize=7)
+    for _n, _c in (("entraînement", "tab:blue"), ("validation", "tab:orange"), ("test", "tab:red")):
+        _d.plot(range(24), explo_s2["cycle"][_n]["profil"], color=_c, label=f"OT, {_n}")
+    _d2 = _d.twinx()
+    _d2.plot(range(24), explo_s2["cycle HUFL"]["profil"], color="gray", ls="--", label="HUFL, tout le fichier")
+    _d.set_xlabel("heure de la journée")
+    _d.set_ylabel("OT, écart à la moyenne de la période (°C)")
+    _d2.set_ylabel("HUFL, écart à sa moyenne")
+    _d.set_title("Cycle journalier de OT par période et de la charge HUFL", fontsize=9)
+    _d.legend(handles=_d.get_lines() + _d2.get_lines(), fontsize=7)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md("Les trois périodes sont celles du découpage du TODO 1, plus bas dans cette étape. "
+                           "À gauche, la courbe de la première année est l'entraînement, et les bandes colorées portent sur "
+                           "la seconde année, sauf les cinq derniers jours de juin 2017, qui appartiennent déjà à la validation.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Questions**
 
     1. Quelles régularités voyez-vous (journée, saison) ? Y a-t-il une tendance de long terme ?
@@ -232,13 +388,57 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(entier_fr, explo_s2, intervalle_fr, mo, nombre_fr):
+    # J'insère dans mes réponses les chiffres de l'exploration
+    _n, _ic, _e = nombre_fr, intervalle_fr, entier_fr
+    _c, _ch = explo_s2["cycle"]["tout"], explo_s2["cycle HUFL"]
+    _ia, _f, _s = explo_s2["intervalle amplitude"], explo_s2["forme"], explo_s2["semaine"]
+    _m1, _m2 = explo_s2["mensuel"]["1re année"], explo_s2["mensuel"]["2e année"]
+    _diff = _m2 - _m1
+    _m, _ec, _charges = explo_s2["moyenne OT"], explo_s2["écart"], explo_s2["charges test normalisées"]
+    _tn, _nouv, _te = explo_s2["test normalisé"], explo_s2["fenêtres nouvelles"], explo_s2["périodes"]["test"]
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
+    #### 1
+
+    La température d'huile suit un cycle saisonnier fort et un cycle journalier faible, et elle baisse nettement d'une
+    année sur l'autre. Sur la première année, sa moyenne mensuelle va de {_n(_m1.min(), 1)} °C en hiver à
+    {_n(_m1.max(), 1)} °C en été (premier panneau du second graphique de cette étape). Son cycle journalier n'a qu'une
+    amplitude de {_n(_c["amplitude"])} °C ({_n(_ia[0])} à {_n(_ia[1])} °C) sur tout le fichier, avec un maximum vers
+    {_c["pic"]} h et un minimum vers {_c["creux"]} h (troisième panneau du premier graphique). Le cycle de la journée pèse
+    donc peu face à celui de l'année, qui couvre {_n(_m1.max() - _m1.min(), 1)} °C.
+
+    Ce cycle journalier est décalé par rapport à celui de la charge. La charge HUFL culmine vers {_ch["pic"]} h, loin du
+    maximum de l'huile, et la forme d'une journée se retrouve le lendemain avec une corrélation de
+    {_ic(_f["OT"]["corrélation"])} pour OT, contre {_ic(_f["HUFL"]["corrélation"])} pour HUFL. La courbe d'une journée
+    d'huile dit donc peu de chose de la suivante. L'huile suit autre chose que la charge de l'heure, sans doute la
+    température extérieure, que les données ne contiennent pas.
+
+    La tendance de long terme est nette. Les mois de la seconde année sont plus froids que ceux de la première dans
+    {int((_diff < 0).sum())} cas sur {len(_diff)}, de {_n(-_diff.max(), 1)} à {_n(-_diff.min(), 1)} °C (premier panneau du
+    second graphique). Le jour de la semaine n'explique que {_n(100 * _s["part"], 1)} % ({_n(100 * _s["intervalle"][0], 1)}
+    à {_n(100 * _s["intervalle"][1], 1)} %) de la variance des moyennes journalières une fois la tendance retirée, pour une
+    amplitude de {_n(_s["amplitude"])} °C. Ce cycle hebdomadaire est trop faible pour guider une prévision.
+
+    #### 2
+
+    Non, la période de test, à la fin du découpage, est bien plus froide que son début. OT vaut en moyenne
+    {_ic(_m["entraînement"])} °C sur l'entraînement, {_ic(_m["validation"])} °C sur la validation et {_ic(_m["test"])} °C
+    sur le test, qui couvre la fin de l'automne et l'hiver, du {_te[0]:%d/%m/%Y} au {_te[1]:%d/%m/%Y}.
+
+    L'écart de {_n(-_ec["total"], 1)} °C entre l'entraînement et le test a deux causes. La même période de l'année, un an
+    plus tôt, était déjà plus froide de {_n(-_ec["saison"], 1)} °C que la moyenne de l'entraînement, ce qui mesure l'effet
+    de la saison. Le test est encore plus froid de {_n(-_ec["année"], 1)} °C que cette période, ce qui mesure une seconde
+    année plus froide. Les charges du test restent au niveau de l'entraînement ou au-dessus, de
+    {_n(min(_charges.values()))} à {_n(max(_charges.values()))} écart-type, donc une charge plus faible n'explique pas cette
+    baisse.
+
+    Un modèle entraîné sur le début voit donc arriver des niveaux qu'il a rarement rencontrés. Normalisé avec les
+    statistiques de l'entraînement, le test a une moyenne de {_n(_tn[0])} et un écart-type de {_n(_tn[1])}. Surtout,
+    {_e(_nouv[0])} de ses {_e(_nouv[1])} fenêtres d'entrée ont une moyenne plus basse que toutes les fenêtres
+    d'entraînement. Un modèle qui a appris des niveaux absolus doit alors extrapoler hors de ce qu'il a vu.
     """)
     return
 
@@ -262,8 +462,12 @@ def _(mo):
 @app.function
 def decouper_et_normaliser(valeurs, n_train, n_val, n_test):
     """Découpage chronologique puis normalisation avec les statistiques de l'entraînement."""
-    # TODO 1
-    raise NotImplementedError("À compléter")
+    train = valeurs[:n_train]
+    val = valeurs[n_train:n_train + n_val]
+    test = valeurs[n_train + n_val:n_train + n_val + n_test]
+    moyenne, ecart_type = train.mean(axis=0), train.std(axis=0)  # un nombre par canal
+    return ((train - moyenne) / ecart_type, (val - moyenne) / ecart_type, (test - moyenne) / ecart_type,
+            moyenne, ecart_type)
 
 
 @app.cell(hide_code=True)
@@ -294,8 +498,10 @@ def _(mo):
 def _(np):
     def creer_fenetres(serie, taille_entree, horizon):
         """Série 1D -> X (N, taille_entree), Y (N, horizon)."""
-        # TODO 2
-        raise NotImplementedError("À compléter")
+        n = len(serie) - taille_entree - horizon + 1
+        X = np.stack([serie[i:i + taille_entree] for i in range(n)])  # copies, pas des vues
+        Y = np.stack([serie[i + taille_entree:i + taille_entree + horizon] for i in range(n)])
+        return X, Y
     return (creer_fenetres,)
 
 
@@ -356,13 +562,11 @@ def _(mo):
 def _(np):
     def prevision_naive(X, horizon):
         """Répète la dernière valeur observée."""
-        # TODO 3a
-        raise NotImplementedError("À compléter")
+        return np.repeat(X[:, -1:], horizon, axis=1)
 
     def prevision_saisonniere(X, horizon, periode=24):
         """Recopie ce qui s'est passé une période plus tôt (horizon <= periode)."""
-        # TODO 3b
-        raise NotImplementedError("À compléter")
+        return X[:, -periode:][:, :horizon].copy()  # chaque fenêtre la sienne
     return prevision_naive, prevision_saisonniere
 
 
@@ -426,16 +630,157 @@ def _(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def prevision_profil(X, debut, profil, horizon):
+        """Pour chaque fenêtre, je pars de sa dernière valeur et j'ajoute l'écart du profil horaire entre l'heure visée et l'heure
+        présente, l'heure d'une ligne étant son indice modulo 24, et je renvoie les prévisions (N, horizon)."""
+        present = np.asarray(debut) + X.shape[1] - 1
+        visees = present[:, None] + np.arange(1, horizon + 1)
+        return X[:, -1:] + profil[visees % 24] - profil[present % 24][:, None]
+    return (prevision_profil,)
+
+
+@app.cell(hide_code=True)
+def _(ecart_ot, np):
+    def mae_par_horizon(prevision, cible):
+        """Je renvoie la MAE en °C de chacun des pas de l'horizon."""
+        return np.abs(prevision - cible).mean(axis=0) * ecart_ot
+    return (mae_par_horizon,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    HORIZON,
+    X_te,
+    X_tr,
+    X_va,
+    Y_te,
+    Y_tr,
+    Y_va,
+    ecart_ot,
+    intervalle_blocs,
+    mae_par_horizon,
+    np,
+    prevision_naive,
+    prevision_profil,
+    prevision_saisonniere,
+    serie_te,
+    serie_tr,
+    serie_va,
+):
+    # Je mesure les quatre références sur la validation et le test, avec leurs écarts appariés
+    from sklearn.linear_model import Ridge as _Ridge
+
+    _ridge = _Ridge(alpha=10).fit(X_tr, Y_tr)
+    _profil = serie_tr[:, -1].reshape(-1, 24).mean(0)  # l'entraînement commence à minuit
+    _paires = [("saisonnière", "naïve"), ("ridge", "naïve"), ("naïve et profil", "naïve"), ("ridge", "naïve et profil")]
+    _mae, _ecarts, _horizon, _biais, _rapport, _previsions, _pas = {}, {}, {}, {}, {}, {}, {}
+    for _p, (_X, _Y, _debut) in {"validation": (X_va, Y_va, 8640), "test": (X_te, Y_te, 11520)}.items():
+        _prev = {"naïve": prevision_naive(_X, HORIZON), "saisonnière": prevision_saisonniere(_X, HORIZON), "ridge": _ridge.predict(_X),
+                 "naïve et profil": prevision_profil(_X, _debut + np.arange(len(_X)), _profil, HORIZON)}
+        _err = {_m: np.abs(_v - _Y).mean(1) * ecart_ot for _m, _v in _prev.items()}
+        _mae[_p] = {_m: (float(_e.mean()), *intervalle_blocs(lambda i: _e[i].mean(), len(_e), 168)) for _m, _e in _err.items()}
+        _ecarts[_p] = {f"{_a} - {_b}": (float((_err[_a] - _err[_b]).mean()),
+                                         *intervalle_blocs(lambda i: (_err[_a][i] - _err[_b][i]).mean(), len(_Y), 168))
+                       for _a, _b in _paires}
+        _horizon[_p] = {_m: mae_par_horizon(_v, _Y) for _m, _v in _prev.items()}
+        _pas[_p] = {_m: {_h: (float(_eh.mean()), *intervalle_blocs(lambda i: _eh[i].mean(), len(_eh), 168))
+                         for _h in (1, 24) for _eh in [np.abs(_prev[_m][:, _h - 1] - _Y[:, _h - 1]) * ecart_ot]}
+                    for _m in ("naïve", "saisonnière", "ridge")}
+        _biais[_p] = float((_prev["ridge"] - _Y).mean() * ecart_ot)
+        _rapport[_p] = _mae[_p]["ridge"][0] / _mae[_p]["naïve"][0]
+        _previsions[_p] = {"naïve": _prev["naïve"], "ridge": _prev["ridge"]}
+    _ridge_24 = _Ridge(alpha=10).fit(X_tr[:, -24:], Y_tr)
+    base_s3 = {
+        "mae": _mae, "écarts": _ecarts, "par horizon": _horizon, "horizons": _pas, "biais ridge": _biais, "ridge sur naïve": _rapport,
+        "naïve par période": {_p: float(np.abs(prevision_naive(_X, HORIZON) - _Y).mean() * ecart_ot)
+                              for _p, (_X, _Y) in {"entraînement": (X_tr, Y_tr), "validation": (X_va, Y_va), "test": (X_te, Y_te)}.items()},
+        "variation horaire": {_p: float(np.abs(np.diff(_s[:, -1])).mean() * ecart_ot)
+                              for _p, _s in {"entraînement": serie_tr, "validation": serie_va, "test": serie_te}.items()},
+        "pénalités": {_alpha: float(np.abs(_Ridge(alpha=_alpha).fit(X_tr, Y_tr).predict(X_va) - Y_va).mean() * ecart_ot)
+                      for _alpha in (1e-4, 1e-2, 1, 10, 100, 1e3, 1e4)},
+        "ridge 24 h": {"validation": float(np.abs(_ridge_24.predict(X_va[:, -24:]) - Y_va).mean() * ecart_ot),
+                       "test": float(np.abs(_ridge_24.predict(X_te[:, -24:]) - Y_te).mean() * ecart_ot)},
+        "prévisions": _previsions, "ridge": _ridge, "paramètres ridge": int(_ridge.coef_.size + _ridge.intercept_.size),
+    }
+    return (base_s3,)
+
+
+@app.cell(hide_code=True)
+def _(base_s3, mo, plt):
+    # Je trace l'erreur de chaque référence selon l'horizon, sur la validation et sur le test
+    _fig, _axes = plt.subplots(1, 2, figsize=(10, 3.4), sharey=True)
+    for _ax, _p in zip(_axes, ("validation", "test")):
+        for _m, _v in base_s3["par horizon"][_p].items():
+            _ax.plot(range(1, 25), _v, marker=".", label=_m)
+        _ax.set_title(f"MAE de chaque référence selon l'horizon, {_p}", fontsize=9)
+        _ax.set_xlabel("horizon (heures)")
+    _axes[0].set_ylabel("MAE (°C)")
+    _axes[0].legend(fontsize=7)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md("La prévision « naïve et profil » ajoute à la dernière valeur le profil horaire moyen de l'entraînement. "
+                           "La ridge est celle du tableau ci-dessus, ajustée sur les fenêtres d'entraînement.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Question** : la prévision saisonnière fait-elle mieux que la naïve ? Est-ce ce que vous attendiez après
     l'exploration de l'étape 2 ? Proposez une explication.
     """)
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
-    **Votre réponse :** ...
+@app.cell(hide_code=True)
+def _(base_s3, explo_s2, intervalle_fr, mo, nombre_fr):
+    # J'insère dans ma réponse les erreurs des quatre références
+    _n, _ic = nombre_fr, intervalle_fr
+    _oppose = lambda t: (-t[0], -t[2], -t[1])
+    _mv, _mt = base_s3["mae"]["validation"], base_s3["mae"]["test"]
+    _ev, _et = base_s3["écarts"]["validation"], base_s3["écarts"]["test"]
+    _h = base_s3["horizons"]["test"]
+    _cy = explo_s2["cycle"]
+    mo.md(f"""
+    **Votre réponse :**
+
+    Non, la prévision saisonnière fait moins bien que la naïve. Sur le test, sa MAE vaut {_ic(_mt["saisonnière"])} °C
+    contre {_ic(_mt["naïve"])} °C pour la naïve, un écart apparié de {_ic(_et["saisonnière - naïve"])} °C. Sur la
+    validation, l'ordre est le même, {_ic(_mv["saisonnière"])} contre {_ic(_mv["naïve"])} °C, mais l'écart de
+    {_ic(_ev["saisonnière - naïve"])} °C n'y est pas établi.
+
+    Elle perd parce qu'elle recopie le niveau de la veille. Son erreur vaut {_ic(_h["saisonnière"][1])} °C à une heure
+    d'horizon comme {_ic(_h["saisonnière"][24])} °C à 24 heures, alors que celle de la naïve vaut {_ic(_h["naïve"][1])} °C à
+    une heure et ne monte à {_ic(_h["naïve"][24])} °C qu'à 24 heures, où les deux prévisions coïncident (graphique de cette
+    étape). Cette erreur de la naïve à 24 heures mesure le changement de OT en un jour, du même ordre que l'amplitude de
+    son cycle journalier sur le test, {_n(_cy["test"]["amplitude"])} °C. Recopier la veille revient donc à reprendre un
+    niveau déjà périmé.
+
+    Je m'attendais à ce résultat, puisque l'exploration montrait un cycle journalier faible mais réel. Ajouter à la
+    dernière valeur le profil horaire de l'entraînement abaisse la MAE de validation de
+    {_ic(_oppose(_ev["naïve et profil - naïve"]))} °C, mais l'alourdit de {_ic(_et["naïve et profil - naïve"])} °C sur le
+    test, un écart non établi, parce que le cycle n'y a plus qu'une amplitude de {_n(_cy["test"]["amplitude"])} °C contre
+    {_n(_cy["entraînement"]["amplitude"])} °C sur l'entraînement. Le cycle sert donc à corriger un peu la dernière valeur.
+
+    La régression Ridge fait mieux que ces références. Sur la validation, elle abaisse la MAE de
+    {_ic(_oppose(_ev["ridge - naïve"]))} °C par rapport à la naïve et de {_ic(_oppose(_ev["ridge - naïve et profil"]))} °C par
+    rapport à la naïve corrigée du profil. Sa MAE de validation remonte de {_n(_mv["ridge"][0])} à
+    {_n(base_s3["ridge 24 h"]["validation"])} °C quand elle ne voit que les 24 dernières heures, donc elle tire parti des
+    heures plus anciennes de la fenêtre.
     """)
     return
 
