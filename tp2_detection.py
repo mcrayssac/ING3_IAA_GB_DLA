@@ -3230,20 +3230,36 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(application_s9, classes_s6, comptage_s8, cout_s6, mo, seuils_s7, test_s7):
+    # Je remplis la fiche avec les valeurs de la validation et la mesure unique du test.
+    mo.stop(test_s7 is None, mo.md("Ma fiche attend la mesure sur le test."))
+    _n = lambda v, d=1: f"{v:.{d}f}".replace(".", ",")
+    _pc = lambda v, d=1: _n(100 * v, d)
+    _ic = lambda ic, d=1: f"{_pc(ic[0], d)} à {_pc(ic[1], d)} %"
+    _e = lambda v: f"{int(round(v)):,}".replace(",", " ")
+    _taux = lambda t: f"{_pc(t[0])} % ({_ic(t[1])})"
+    _part = lambda t: f"{_pc(t[0] / t[1])} % ({_ic(t[2])})"
+    _ecart = lambda t, k=100, d=1: f"{_n(k * t[0], d)} ({_n(k * t[1][0], d)} à {_n(k * t[1][1], d)})"
+    _T, _H, _B, _V = test_s7["no_helmet"], test_s7["helmet"], test_s7["baseline"], seuils_s7["bilans"]["no_helmet"]
+    _a, _ck, _p = application_s9["sens"], classes_s6["checkpoint"], application_s9["parametres"]
+    _fl, _fr = _a["droite"]["familles"]["plan large"], _a["droite"]["familles"]["plan rapproché"]
+    _t, _th, _ms = _n(test_s7["seuils"][0], 2), cout_s6["threads"], application_s9["temps"]
+    _demi = lambda q, n: 1.96 * (q * (1 - q) / n) ** 0.5  # formule de l'énoncé
+    _formule = lambda k, n: _taux((k / n, (k / n - _demi(k / n, n), k / n + _demi(k / n, n))))
+    assert _a["à l'envers"]["juste"][0] == 0
+    mo.md(f"""
     | Rubrique | Votre réponse |
     |---|---|
     | Problème métier | Détecter les personnes sans casque sur un chantier |
-    | Baseline classique et son score (test, classe casque : elle ne détecte pas l'absence de casque) | ... |
-    | Modèle retenu et pourquoi | ... |
-    | Métrique principale et score obtenu (test, classe `no_helmet`, au seuil retenu) | ... |
-    | Seuil retenu et justification métier | ... |
-    | Coût (entraînement, inférence, matériel) ; pour l'inférence, le modèle fourni a la même architecture que le YOLOv8n de l'étape 4 | ... |
-    | Principaux cas d'échec | ... |
-    | Le deep learning est-il justifié ici ? | ... |
-    | Déployable en l'état ? Sinon, que manque-t-il ? | ... |
+    | Baseline classique et son score (test, classe casque : elle ne détecte pas l'absence de casque) | La détection des casques jaunes et orange par leur couleur, avec les réglages de l'énoncé. Sur les {_H["tp"] + _H["fn"]} casques du test, elle en trouve {_B["tp"]} pour {_B["fp"]} fausses boîtes, soit une précision de {_formule(_B["tp"], _B["tp"] + _B["fp"])} et un rappel de {_formule(_B["tp"], _B["tp"] + _B["fn"])}, intervalles par la formule de l'énoncé, et un F1 de {_n(test_s7["f1"][1], 3)}. Le modèle fourni, au seuil de {_n(test_s7["seuils"][1], 2)} sur les mêmes images, atteint une précision de {_taux(_H["precision"])}, un rappel de {_taux(_H["rappel"])}, intervalles tirés sur les images, et un F1 de {_n(test_s7["f1"][0], 3)}. |
+    | Modèle retenu et pourquoi | Le YOLOv8n fourni, affiné pendant {_ck["epoques"]} époques sur Construction-PPE, avec un seuil de {_t} pour `no_helmet`. Sur les casques du test, il dépasse la baseline de {_ecart(test_s7["ecart_rappel"])} points de rappel et de {_ecart(test_s7["ecart_f1"], 1, 3)} de F1, écarts appariés tirés sur les images. Surtout, il détecte l'absence de casque, que la baseline ne peut pas signaler. |
+    | Métrique principale et score obtenu (test, classe `no_helmet`, au seuil retenu) | Le rappel de `no_helmet`, mesuré une fois sur le test au seuil de {_t} par la voie de l'étape 7, qui prédit depuis les fichiers au plancher de 0,01. Il vaut {_taux(_T["rappel"])} sur les {_T["tp"] + _T["fn"]} têtes nues du test, avec une précision de {_taux(_T["precision"])}, et il va de {_part(_T["familles"]["plan large"])} dans les plans larges à {_part(_T["familles"]["plan rapproché"])} dans les plans rapprochés. L'alerte se déclenche sur {_T["alerte_avec"][0]} des {_T["alerte_avec"][1]} images qui portent une tête nue, soit {_part(_T["alerte_avec"])}, et sur {_T["alerte_sans"][0]} des {_T["alerte_sans"][1]} images sans tête nue, soit {_part(_T["alerte_sans"])}. |
+    | Seuil retenu et justification métier | {_t}, la plus basse valeur du curseur, fixé sur la validation, où il laisse {_V["fn"]} oublis pour {_V["fp"]} fausses boîtes. Sur un chantier, un oubli peut coûter un accident et une fausse alerte quelques secondes de vérification, et ce seuil devient le moins cher des seuils du curseur dès qu'un oubli coûte plus de {_n(seuils_s7["equilibre_boites"])} fausses boîtes ou plus de {_n(seuils_s7["equilibre_images"])} image en fausse alerte. Une image prédite seule, comme dans l'application, donne sur la validation à ce seuil une précision de {_taux(_a["droite"]["precision"])} et un rappel de {_taux(_a["droite"]["rappel"])}, contre {_taux(_V["precision"])} et {_taux(_V["rappel"])} par la voie de l'étape 7 dont viennent les valeurs du test. |
+    | Coût (entraînement, inférence, matériel) ; pour l'inférence, le modèle fourni a la même architecture que le YOLOv8n de l'étape 4 | Environ {_n(cout_s6["extrapolation"] / 60, 0)} minutes d'entraînement pour {_ck["epoques"]} époques sur le processeur de mon Mac avec {_th} threads, mise en place et validations comprises, extrapolées des {_n(cout_s6["propre"])} s d'entraînement de mon fine-tuning court. Le fichier du modèle fourni enregistre {_e(_ck["temps"])} s, soit {_e(_ck["temps"] / 60)} minutes, hors mise en place et validation finale, sur une machine qu'il ne nomme pas, si bien que cette durée ne se compare pas à la mienne. Sur le processeur de mon Mac, l'inférence d'une image au seuil de {_t} prend {_n(_ms[1])} ms avec 1 thread, en médiane après échauffement, pour {_n(comptage_s8["yolo_carre"])} milliards d'opérations au plus et {_n(_p["tp2_yolov8n_ppe_20ep.pt"] / 1e6, 2)} millions de paramètres contre {_n(_p["yolov8n.pt"] / 1e6, 2)} millions pour le YOLOv8n de l'étape 4, si bien qu'un seul cœur suffit largement pour une image par seconde. Avec {max(_ms)} threads, cette médiane, ici de {_n(_ms[max(_ms)])} ms, varie d'une exécution à l'autre et ne bat pas toujours celle d'un seul thread. |
+    | Principaux cas d'échec | Les plans larges, où le rappel de `no_helmet` sur le test n'est que de {_part(_T["familles"]["plan large"])}, et les têtes de moins de 8 pixels sur l'image ramenée à 416 pixels, dont {_T["tailles"]["moins de 8"][0]} des {_T["tailles"]["moins de 8"][1]} sont trouvées. Une photo tournée par le téléphone fait aussi échouer l'application, qui n'en lit pas l'orientation. Sur les {_a["droite"]["alerte_avec"][1]} images de validation avec une tête nue, au seuil de {_t}, l'alerte touche {_a["droite"]["alerte_avec"][0]} images droites, {_a["quart horaire"]["alerte_avec"][0]} tournées d'un quart horaire, {_a["quart antihoraire"]["alerte_avec"][0]} d'un quart antihoraire et {_a["à l'envers"]["alerte_avec"][0]} à l'envers, ces dernières sans aucune boîte juste. |
+    | Le deep learning est-il justifié ici ? | Oui. La baseline ne cherche que des casques d'une couleur et ne peut pas signaler une tête sans casque, alors que le modèle trouve {_taux(_T["rappel"])} des têtes nues du test. Ce gain coûte peu, avec {_n(_ms[1])} ms par image sur un seul thread du processeur de mon Mac. |
+    | Déployable en l'état ? Sinon, que manque-t-il ? | Non. Sur la validation au seuil de {_t}, une image prédite seule déclenche l'alerte sur {_fl["avec"][0]} des {_fl["avec"][1]} plans larges qui portent une tête nue, soit {_part(_fl["avec"])}, contre {_fr["avec"][0]} des {_fr["avec"][1]} plans rapprochés, soit {_part(_fr["avec"])}, avec des fausses alertes sur {_fl["sans"][0]} des {_fl["sans"][1]} plans larges et {_fr["sans"][0]} des {_fr["sans"][1]} plans rapprochés sans tête nue. Il manque une caméra placée ou réglée pour que les têtes des ouvriers lointains dépassent 32 pixels sur l'image ramenée à 416 pixels, la lecture de l'orientation des photos, et une mesure sur des images de la caméra du chantier. |
     """)
     return
 
