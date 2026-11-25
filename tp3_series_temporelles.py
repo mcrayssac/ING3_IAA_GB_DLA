@@ -1804,9 +1804,188 @@ def _(mo, np, plt, scores_anomalie, scores_validation, seuil_centile):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def intervalle_exact(k, n):
+        """Je renvoie l'intervalle exact de Clopper-Pearson à 95 % d'une proportion de k succès sur n."""
+        from scipy.stats import beta
+
+        bas = 0.0 if k == 0 else float(beta.ppf(0.025, k, n - k + 1))
+        haut = 1.0 if k == n else float(beta.ppf(0.975, k + 1, n - k))
+        return bas, haut
+    return (intervalle_exact,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def compte_fr(compte):
+        """Je renvoie un compte k sur n suivi de son intervalle exact en pourcentage, à partir du tuple (k, n, bas, haut)."""
+        k, n, bas, haut = compte
+        return f"{k} sur {n} ({nombre_fr(100 * bas, 1)} à {nombre_fr(100 * haut, 1)} %)"
+    return (compte_fr,)
+
+
+@app.cell(hide_code=True)
+def _(fenetres_evenement, intervalle_exact, np, precision_rappel):
+    def bilan_seuil_anomalies(scores, etiquettes, evenements, seuil):
+        """Pour un seuil, je compte les alertes, les fausses alertes et les fenêtres anormales manquées, je donne la précision et
+        le rappel par fenêtre, les événements trouvés par type avec leur intervalle exact, un événement étant trouvé quand une
+        fenêtre qu'il touche alerte, et le rang en pourcentage de son plus haut score parmi les fenêtres normales."""
+        alertes = scores > seuil
+        normales = scores[etiquettes == 0]
+        precision, rappel = precision_rappel(scores, etiquettes, seuil)
+        trouves, rangs = {}, {}
+        for e in evenements:
+            fenetres = fenetres_evenement(e, len(scores))
+            trouves.setdefault(e["type"], []).append(bool(alertes[fenetres].any()))
+            rangs.setdefault(e["type"], []).append(float(100 * (normales < scores[fenetres].max()).mean()))
+        total = sum(sum(t) for t in trouves.values())
+        return {"seuil": float(seuil), "alertes": int(alertes.sum()), "fausses": int((alertes & (etiquettes == 0)).sum()),
+                "manquées": int((~alertes & (etiquettes == 1)).sum()), "précision": precision, "rappel": rappel,
+                "trouvés": (total, len(evenements), *intervalle_exact(total, len(evenements))),
+                "par type": {t: (sum(v), len(v), *intervalle_exact(sum(v), len(v))) for t, v in trouves.items()},
+                "rangs": rangs, "rang médian": {t: float(np.median(v)) for t, v in rangs.items()}}
+    return (bilan_seuil_anomalies,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def gels_naturels(donnees):
+        """Pour chaque canal du tableau brut, je renvoie les suites d'au moins 24 valeurs égales, avec leur canal, leur ligne de
+        début et leur durée."""
+        gels = []
+        for canal in donnees.columns:
+            x = donnees[canal].to_numpy()
+            ruptures = np.flatnonzero(np.diff(x) != 0) + 1
+            for debut, fin in zip(np.r_[0, ruptures], np.r_[ruptures, len(x)]):
+                if fin - debut >= 24:
+                    gels.append({"canal": canal, "début": int(debut), "durée": int(fin - debut)})
+        return gels
+    return (gels_naturels,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    A_tr,
+    anom_s5,
+    bilan_seuil_anomalies,
+    ett,
+    gels_naturels,
+    intervalle_blocs,
+    np,
+    serie_te,
+    serie_va,
+    y_anomalie,
+    y_anomalie_va,
+):
+    # Je mesure le coût de chaque seuil sur la validation, puis ce que donnent les seuils retenus sur le test
+    _yv, _yt = y_anomalie_va, y_anomalie
+    _ev_te = anom_s5["événements"]["test"]
+    _paires = ((5, 100), (1, 50))
+    _detecteurs = {}
+    for _d in ("autoencodeur", "ACP"):
+        _sv, _st = anom_s5["scores"]["validation"][_d], anom_s5["scores"]["test"][_d]
+
+        def _test(centile, sv=_sv, st=_st):
+            b = bilan_seuil_anomalies(st, _yt, _ev_te, np.percentile(sv, centile))
+            return {**b, "centile": centile, "coûts": {k: k[0] * b["fausses"] + k[1] * b["manquées"] for k in _paires}}
+
+        _seuils = np.percentile(_sv, np.arange(100))
+        _fausses = np.array([int(((_sv > _t) & (_yv == 0)).sum()) for _t in _seuils])  # compté par fenêtre
+        _manquees = np.array([int(((_sv <= _t) & (_yv == 1)).sum()) for _t in _seuils])
+        _detecteurs[_d] = {"test 85": _test(85), "test tout alerter": {k: k[0] * int((_yt == 0).sum()) for k in _paires}}
+        for _k in _paires:
+            _couts = _k[0] * _fausses + _k[1] * _manquees
+            _opt, _cur = int(np.argmin(_couts)), 50 + int(np.argmin(_couts[50:]))
+            _detecteurs[_d][_k] = {"coûts": _couts, "optimum": _opt, "curseur": _cur, "coût 85": int(_couts[85]),
+                                   "tout alerter": _k[0] * int((_yv == 0).sum()), "test optimum": _test(_opt), "test curseur": _test(_cur)}
+    _sv_ae, _st_ae = anom_s5["scores"]["validation"]["autoencodeur"], anom_s5["scores"]["test"]["autoencodeur"]
+    _semaines = {"validation": len(_yv) * 12 / 168, "test": len(_yt) * 12 / 168}
+    _q = 100 * (1 - 2 / 14)  # 14 fenêtres par semaine
+    _deux = bilan_seuil_anomalies(_st_ae, _yt, _ev_te, np.percentile(_sv_ae, _q))
+
+    def _episodes(alertes):
+        return int(alertes[0] + (alertes[1:] & ~alertes[:-1]).sum())
+
+    _gels = [{**_g, "date": ett["date"].iloc[_g["début"]]} for _g in gels_naturels(ett.drop(columns="date"))]
+
+    def _touche(debut, j, pas):
+        return any(debut + pas * j < _g["début"] + _g["durée"] and debut + pas * j + 48 > _g["début"] for _g in _gels)
+
+    _episodes_va = np.array([_episodes(_sv_ae > np.percentile(_sv_ae, _c)) for _c in range(100)]) / _semaines["validation"]
+    _p85 = np.percentile(_sv_ae, 85)
+    _hautes = np.flatnonzero((_sv_ae > _p85) & (_yv == 0))
+    seuil_s6 = {
+        **_detecteurs,
+        "deux par semaine": {**_deux, "centile": _q, "semaines": _semaines, "alertes par semaine": _deux["alertes"] / _semaines["test"],
+                             "épisodes par semaine": _episodes_va, "épisodes max": (float(_episodes_va.max()), int(_episodes_va.argmax()))},
+        "queues": {_nom: {_p: (float(_f(_v)), *intervalle_blocs(lambda i: _f(_v[i]), len(_v), 8))
+                          for _p, _v in (("validation", _sv_ae), ("test", _st_ae))}
+                   for _nom, _f in (("médiane", np.median), ("centile 90", lambda v: np.quantile(v, 0.9)))},
+        "canaux plus calmes en hiver": (int((serie_te.std(0) < serie_va.std(0)).sum()), serie_te.shape[1]),
+        "normales hautes": {"nombre": len(_hautes),
+                            "par mois": ett["date"].iloc[8640 + 12 * _hautes].dt.month.value_counts().sort_index().to_dict(),
+                            "sur un gel": sum(_touche(8640, _j, 12) for _j in _hautes)},
+        "gels": _gels,
+        "fenêtres sur un gel": {"entraînement": (sum(_touche(0, _j, 4) for _j in range(len(A_tr))), len(A_tr)),
+                                "validation": (sum(_touche(8640, _j, 12) for _j in range(len(_yv))), len(_yv)),
+                                "test": (sum(_touche(11520, _j, 12) for _j in range(len(_yt))), len(_yt))},
+    }
+    return (seuil_s6,)
+
+
+@app.cell(hide_code=True)
+def _(mo, plt, seuil_s6):
+    # Je trace le coût de validation de l'autoencodeur selon le centile du seuil, pour deux jeux de coûts
+    _fig, _axes = plt.subplots(1, 2, figsize=(10, 3.2))
+    for _ax, _k in zip(_axes, ((5, 100), (1, 50))):
+        _r = seuil_s6["autoencodeur"][_k]
+        _ax.axvspan(50, 99, color="gray", alpha=0.12, label="plage du curseur")
+        _ax.plot(range(100), _r["coûts"], color="tab:blue", label="coût de validation")
+        _ax.axhline(_r["tout alerter"], color="tab:red", ls="--", lw=1, label="une alerte sur chaque fenêtre")
+        _ax.scatter([_r["optimum"]], [_r["coûts"][_r["optimum"]]], color="black", zorder=3, label=f"optimum, centile {_r['optimum']}")
+        _ax.set_title(f"Coût de validation, fausse alerte à {_k[0]} et oubli à {_k[1]}", fontsize=9)
+        _ax.set_xlabel("seuil (centile des scores de validation)")
+        _ax.set_ylabel("coût total sur la validation")
+        _ax.legend(fontsize=7)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md("Le coût compte chaque fenêtre, comme la cellule de base, dont le curseur couvre les centiles 50 à 99.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(anom_s5, compte_fr, entier_fr, mo, nombre_fr, np, seuil_s6, y_anomalie):
+    # J'insère dans mes réponses les seuils, leurs coûts et les anomalies trouvées
+    _n, _e = nombre_fr, entier_fr
+    _ae, _acp = seuil_s6["autoencodeur"], seuil_s6["ACP"]
+    _k50, _k20 = _ae[(1, 50)], _ae[(5, 100)]
+    _opt = _k50["test optimum"]
+    _deux, _q, _h = seuil_s6["deux par semaine"], seuil_s6["queues"], seuil_s6["normales hautes"]
+    _gel, _calmes = seuil_s6["fenêtres sur un gel"], seuil_s6["canaux plus calmes en hiver"]
+    _sv = anom_s5["scores"]["validation"]["autoencodeur"]
+    _t85, _tc = _ae["test 85"], _k20["test curseur"]
+    _derive = max(len(_ev["fenêtres"]) for _ev in anom_s5["événements"]["test"] if _ev["type"] == "dérive")
+    _r, _r_acp = _t85["rang médian"], _acp["test 85"]["rang médian"]
+    _noms_mois = {6: "juin", 7: "juillet", 8: "août", 9: "septembre", 10: "octobre"}
+    _mois = " et ".join(f"{_k} en {_noms_mois[_m]}" for _m, _k in _h["par mois"].items())
+    _iq = lambda t: f"{_n(t[0], 3)} ({_n(t[1], 3)} à {_n(t[2], 3)})"
+    mo.md(f"""
     **Votre réponse :**
 
     1. Quel seuil retiendriez-vous si une panne de transformateur coûte 50 fois plus cher qu'un déplacement
@@ -1816,7 +1995,61 @@ def _(mo):
        cas, que faudrait-il prévoir pour un système qui reste en service plusieurs mois ?
     3. Quels types d'anomalies injectées sont les plus difficiles à détecter, et pourquoi ?
 
-    ...
+    #### 1
+
+    Pour une panne qui coûte 50 fois un déplacement inutile, je retiens le {_k50["optimum"]}e centile des scores de
+    validation de l'autoencodeur fourni, sous la plage du curseur. Sur la validation, il coûte l'équivalent de
+    {_e(_k50["coûts"][_k50["optimum"]])} déplacements, contre {_e(_k50["tout alerter"])} pour une alerte sur chaque fenêtre
+    et {_e(_k50["coûts"][_k50["curseur"]])} pour la meilleure position du curseur, le {_k50["curseur"]}e centile (troisième
+    graphique de cette étape). Si l'équipe ne peut traiter que deux alertes par semaine, comptées en fenêtres, je retiens
+    le {_n(_deux["centile"], 1)}e centile.
+
+    Sur le test, le {_k50["optimum"]}e centile trouve {compte_fr(_opt["trouvés"])} des événements pour {_e(_opt["fausses"])}
+    fausses alertes, et il coûte {_e(_opt["coûts"][(1, 50)])} déplacements contre {_e(_ae["test tout alerter"][(1, 50)])}
+    pour une alerte sur chaque fenêtre. Le seuil de deux alertes par semaine ne trouve que {compte_fr(_deux["trouvés"])} des
+    événements, avec {_n(_deux["alertes par semaine"])} alerte par semaine en moyenne sur le test.
+
+    Ces réponses dépendent de la façon de compter. Le coût compte des fenêtres, si bien qu'une dérive manquée, qui touche
+    {_derive} fenêtres, pèse {_derive} fois le prix d'une panne. Comptées en épisodes, c'est-à-dire en suites d'alertes
+    consécutives qui ne demandent qu'un déplacement, deux alertes par semaine ne contraignent pas le seuil, puisque aucun
+    seuil ne dépasse {_n(_deux["épisodes max"][0])} épisode par semaine sur la validation, atteint au
+    {_deux["épisodes max"][1]}e centile.
+
+    #### 2
+
+    Non, le seuil fixé sur la validation ne donne pas sur le test les erreurs attendues. Au 85e centile, la validation lève
+    {int((_sv > np.percentile(_sv, 85)).sum())} alertes et le test seulement {_t85["alertes"]}, qui manquent
+    {_t85["manquées"]} des {int(y_anomalie.sum())} fenêtres anormales. Le {_k50["optimum"]}e centile, le moins cher sur la
+    validation, coûte même plus sur le test qu'une alerte sur chaque fenêtre.
+
+    Les scores n'ont pas la même queue sur les deux périodes. Leurs médianes se recouvrent,
+    {_iq(_q["médiane"]["validation"])} sur la validation et {_iq(_q["médiane"]["test"])} sur le test, mais le 90e centile
+    passe de {_iq(_q["centile 90"]["validation"])} à {_iq(_q["centile 90"]["test"])}. Les {_h["nombre"]} fenêtres normales
+    de la validation au-dessus du seuil tombent {_mois}, et {_h["sur un gel"]} d'entre elles touchent un palier naturel, où
+    un capteur reste constant au moins 24 heures. Autrement dit, les scores élevés sont plus fréquents en
+    été, et un seuil fixé sur l'été alerte trop peu en hiver, où {_calmes[0]} des {_calmes[1]} canaux varient moins.
+
+    Un système en service plusieurs mois doit donc revoir son seuil. Je recalculerais le seuil sur les dernières semaines,
+    je suivrais la part de fenêtres en alerte pour repérer une dérive des scores, et je retirerais des données normales les
+    paliers connus, puisque {_e(_gel["entraînement"][0])} des {_e(_gel["entraînement"][1])} fenêtres d'entraînement en
+    touchent un.
+
+    #### 3
+
+    Le capteur figé est l'anomalie la plus difficile, pour l'autoencodeur fourni comme pour l'ACP. Avec l'autoencodeur, le
+    plus haut score de ses fenêtres se place en médiane au {_n(_r["capteur figé"], 0)}e centile des fenêtres normales du
+    test, contre {_n(_r["bruit"], 0)} pour le bruit, {_n(_r["pic"], 0)} pour le pic et {_n(_r["dérive"], 0)} pour la dérive.
+    Avec l'ACP, il se place au {_n(_r_acp["capteur figé"], 0)}e centile, encore le plus bas des quatre types. Ce classement
+    repose sur trois événements par type.
+
+    Compter les événements trouvés à un seul seuil ne suffit pas à classer les types. Au 85e centile, l'autoencodeur trouve
+    {compte_fr(_t85["par type"]["dérive"])} des dérives mais {compte_fr(_t85["par type"]["bruit"])} des bruits, et au
+    {_tc["centile"]}e centile {compte_fr(_tc["par type"]["capteur figé"])} des capteurs figés, contre
+    {compte_fr(_tc["par type"]["pic"])} des pics. Avec trois événements par type, ces intervalles exacts se recouvrent tous.
+
+    Un capteur figé garde une valeur plausible, dans la plage normale, et le score moyenne ce canal avec six autres intacts.
+    Une dérive, au contraire, s'écarte nettement des valeurs normales et touche {_derive} fenêtres. Le bruit n'est manqué
+    qu'aux seuils hauts, parce qu'il oscille autour de la valeur normale.
     """)
     return
 
@@ -1829,20 +2062,96 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    A_te,
+    A_tr,
+    HORIZON,
+    PrevisionLSTM,
+    PrevisionNormalisee,
+    PrevisionPatchTST,
+    PrevisionTCN,
+    X_te,
+    autoencodeur,
+    base_s3,
+    mediane_ms,
+    prevision_naive,
+    prevision_saisonniere,
+    torch,
+):
+    # Je mesure le temps d'inférence d'une fenêtre sur un seul thread du CPU, pour chaque modèle
+    import copy as _copy
+
+    from sklearn.decomposition import PCA as _PCA
+    from sklearn.ensemble import IsolationForest as _IsolationForest
+
+    _x, _a = X_te[:1], A_te[:1]
+    _xt, _at, _a_plat = torch.as_tensor(_x), torch.as_tensor(_a), _a.reshape(1, -1)
+    _plat = A_tr.reshape(len(A_tr), -1)
+    _acp = _PCA(0.9, random_state=0).fit(_plat)  # réglages de tp.scores_classiques
+    _foret = _IsolationForest(n_estimators=200, random_state=0).fit(_plat)
+    _ae = _copy.deepcopy(autoencodeur).cpu().eval()
+    _reseaux = {_n: PrevisionNormalisee(_c()).eval() for _n, _c in (("LSTM", PrevisionLSTM), ("TCN", PrevisionTCN), ("PatchTST", PrevisionPatchTST))}
+    with torch.no_grad():
+        temps_s7 = {
+            "naïve": mediane_ms(lambda: prevision_naive(_x, HORIZON)),
+            "saisonnière": mediane_ms(lambda: prevision_saisonniere(_x, HORIZON)),
+            "ridge": mediane_ms(lambda: base_s3["ridge"].predict(_x)),
+            **{_n: mediane_ms(lambda: _m(_xt)) for _n, _m in _reseaux.items()},
+            "autoencodeur": mediane_ms(lambda: _ae(_at)),
+            "ACP": mediane_ms(lambda: ((_a_plat - _acp.inverse_transform(_acp.transform(_a_plat))) ** 2).mean(1)),
+            "Isolation Forest": mediane_ms(lambda: _foret.score_samples(_a_plat)),
+        }
+    return (temps_s7,)
+
+
+@app.cell(hide_code=True)
+def _(
+    ajustement_ridge_ms,
+    anom_s5,
+    base_s3,
+    compte_fr,
+    entier_fr,
+    graines_s4,
+    intervalle_fr,
+    mo,
+    nombre_fr,
+    seuil_s6,
+    temps_s7,
+):
+    # Je remplis la fiche avec les valeurs de la validation et les mesures du test
+    _n, _ic, _e = nombre_fr, intervalle_fr, entier_fr
+    _oppose = lambda t: (-t[0], -t[2], -t[1])
+    _b, _ap, _ecart = base_s3["mae"], anom_s5["ap"], anom_s5["écarts"]
+    _acp = seuil_s6["ACP"][(1, 50)]
+    _o, _t = _acp["test optimum"], temps_s7
+    _reseaux = [_t["LSTM"], _t["TCN"], _t["PatchTST"]]
+    _tous = [_m for _v in graines_s4["mae_val"].values() for _m in _v]
+    _ap_graines = [_ap["validation"]["autoencodeur"][0], *graines_s4["ap autoencodeur"]]
+    _pen = base_s3["pénalités"]
+    _plat = [_a for _a, _v in _pen.items() if round(_v, 3) == round(_pen[10], 3)]
+    _gel = seuil_s6["fenêtres sur un gel"]["entraînement"]
+    _ic3 = lambda t: _ic(t, 3)
+    mo.md(f"""
     | Rubrique | Prévision de la température | Détection d'anomalies |
     |---|---|---|
     | Problème métier | Anticiper une surchauffe du transformateur | Alerter l'opérateur sur un comportement anormal |
-    | Baseline classique et son score | ... | ... |
-    | Modèle retenu et pourquoi | ... | ... |
-    | Métrique principale et score obtenu | ... | ... |
-    | Seuil ou réglage retenu, justification métier | ... | ... |
-    | Coût (entraînement, inférence, matériel) | ... | ... |
-    | Principaux cas d'échec | ... | ... |
-    | Le deep learning est-il justifié ici ? | ... | ... |
-    | Déployable en l'état ? Sinon, que manque-t-il ? | ... | ... |
+    | Baseline classique et son score | Naïve à {_ic(_b["test"]["naïve"])} °C de MAE sur le test, Ridge à {_ic(_b["test"]["ridge"])} °C | ACP à une AP de {_ic3(_ap["test"]["ACP"])} sur le test, Isolation Forest à {_ic3(_ap["test"]["Isolation Forest"])}, contre {_n(anom_s5["anormales"]["test"][2], 3)} pour un score au hasard |
+    | Modèle retenu et pourquoi | Ridge, choisie sur la validation avec {_ic(_b["validation"]["ridge"], 3)} °C, une MAE plus basse que celle de {sum(_m > _b["validation"]["ridge"][0] for _m in _tous)} des {len(_tous)} entraînements de réseaux, pour {_e(base_s3["paramètres ridge"])} paramètres | ACP, choisie sur la validation avec une AP de {_ic3(_ap["validation"]["ACP"])}, contre {_ic3(_ap["validation"]["autoencodeur"])} pour l'autoencodeur fourni. Selon la graine, l'autoencodeur va de {_n(min(_ap_graines), 3)} à {_n(max(_ap_graines), 3)} et reste sous l'ACP dans {sum(_a < _ap["validation"]["ACP"][0] for _a in _ap_graines)} graines sur {len(_ap_graines)} |
+    | Métrique principale et score obtenu | MAE sur 24 heures, {_ic(_b["test"]["ridge"])} °C sur le test, {_ic(_oppose(base_s3["écarts"]["test"]["ridge - naïve"]))} °C de moins que la naïve | AP sur le test, {_ic3(_ap["test"]["ACP"])} pour l'ACP et {_ic3(_ap["test"]["autoencodeur"])} pour l'autoencodeur, un écart de {_ic3(_ecart["test"]["autoencodeur - ACP"])} non établi |
+    | Seuil ou réglage retenu, justification métier | Pénalité de 10. Sur la validation, la MAE reste à {_n(_pen[10], 3)} °C pour toute pénalité de {_n(min(_plat), 4)} à {_n(max(_plat), 0)} | {_acp["optimum"]}e centile des scores de validation de l'ACP, le moins cher pour une panne à 50 déplacements. Sur le test, {_o["alertes"]} alertes dont {_o["fausses"]} fausses, {compte_fr(_o["trouvés"])} des événements trouvés, pour un coût de {_e(_o["coûts"][(1, 50)])} déplacements contre {_e(seuil_s6["ACP"]["test tout alerter"][(1, 50)])} pour une alerte sur chaque fenêtre. Le protocole fourni, l'autoencodeur au 85e centile, manque {seuil_s6["autoencodeur"]["test 85"]["manquées"]} fenêtres anormales |
+    | Coût (entraînement, inférence, matériel) | Une fenêtre en {_n(_t["ridge"], 3)} ms en médiane sur un fil du processeur, contre {_n(min(_reseaux))} à {_n(max(_reseaux))} ms pour les réseaux, et un ajustement en {_n(ajustement_ridge_ms, 1)} ms | Une fenêtre en {_n(_t["ACP"], 3)} ms en médiane pour l'ACP sur un fil du processeur, {_n(_t["autoencodeur"], 3)} ms pour l'autoencodeur et {_n(_t["Isolation Forest"], 1)} ms pour Isolation Forest |
+    | Principaux cas d'échec | Les horizons longs, avec {_ic(base_s3["horizons"]["test"]["ridge"][24])} °C d'erreur à 24 heures sur le test, et un niveau qui dérive, comme pendant l'hiver du test, où la Ridge surestime de {_n(base_s3["biais ridge"]["test"])} °C en moyenne | Le capteur figé, qui reste dans la plage normale, et les paliers naturels des données, qui touchent {_e(_gel[0])} des {_e(_gel[1])} fenêtres d'entraînement |
+    | Le deep learning est-il justifié ici ? | Non. Aucun réseau ne bat la Ridge sur la validation | Pas démontré. L'autoencodeur et l'ACP ne se départagent sur aucune des deux périodes |
+    | Déployable en l'état ? Sinon, que manque-t-il ? | Pas encore. Le test ne couvre que l'hiver, sans surchauffe, et l'effet d'un réajustement de la Ridge sur les mois récents n'est pas mesuré | Pas encore. Le seuil ne passe pas de l'été à l'hiver. Il faut le recalculer sur les semaines récentes et retirer les paliers connus des données normales |
     """)
     return
 
@@ -1858,14 +2167,92 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def valeurs_page(chemin, motifs):
+        """Je lis la session enregistrée dans une page exportée, j'en retire le balisage et je renvoie les groupes de chaque
+        motif nommé trouvé exactement une fois, puis la liste des motifs qui ne le sont pas."""
+        import html
+        import json
+        import re
+        from pathlib import Path
+
+        try:
+            page = Path(chemin).read_text(encoding="utf-8")
+            session = json.JSONDecoder().raw_decode(page, page.index('"session": {') + len('"session": '))[0]
+        except (OSError, ValueError, KeyError):
+            return {}, list(motifs)
+        morceaux = [" ".join(map(str, o["data"].values())) if isinstance(o.get("data"), dict) else str(o.get("data"))
+                    for cellule in session["cells"] for o in cellule["outputs"]]
+        texte = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", " ".join(morceaux))))
+        trouves = {nom: re.findall(motif, texte) for nom, motif in motifs.items()}
+        return {nom: t[0] for nom, t in trouves.items() if len(t) == 1}, [nom for nom, t in trouves.items() if len(t) != 1]
+    return (valeurs_page,)
+
+
+@app.cell(hide_code=True)
+def _(
+    anom_s5,
+    base_s3,
+    comparaison_s4,
+    graines_s4,
+    intervalle_fr,
+    materiel,
+    mo,
+    nombre_fr,
+    valeurs_page,
+):
+    # Je relis les fiches des TD 1 et 2 et j'insère leurs écarts avec ceux de ce TD
+    from pathlib import Path as _Path
+
+    _N = r"(\d+,\d)"
+    _dossier = _Path(mo.notebook_dir()) / "__marimo__"
+    _td1, _m1 = valeurs_page(_dossier / "tp1_vision.html", {
+        "classique": rf"SVM à noyau RBF, avec C = 10 choisi sur la validation\. {_N} % sur le test, soit \d+ images sur \d+, avec un intervalle à 95 % de {_N} à {_N} %",
+        "réseau": rf"Accuracy, égale au rappel moyen par race puisque le test compte 15 images par race\. {_N} % sur \d+ images, avec un intervalle à 95 % de {_N} à {_N} %"})
+    _td2, _m2 = valeurs_page(_dossier / "tp2_detection.html", {
+        "classique": rf"elle en trouve \d+ pour \d+ fausses boîtes, soit une précision de {_N} % \({_N} à {_N} %\) et un rappel de {_N} % \({_N} à {_N} %\)",
+        "écart": rf"il dépasse la baseline de {_N} \({_N} à {_N}\) points de rappel",
+        "réseau": rf"un rappel de {_N} % \({_N} à {_N} %\), intervalles tirés sur les images",
+        "tête nue": rf"Il vaut {_N} % \({_N} à {_N} %\) sur les \d+ têtes nues du test"})
+    _manque = _m1 + _m2
+    mo.stop(bool(_manque), mo.callout(mo.md("Valeurs introuvables dans les pages des TD 1 et 2 pour " + ", ".join(_manque) + "."),
+                                      kind="warn"))
+    _n, _ic = nombre_fr, intervalle_fr
+    _p = lambda g: f"{g[0]} % ({g[1]} à {g[2]} %)"
+    _meilleur = min(("LSTM", "TCN", "PatchTST"), key=lambda _k: graines_s4["résumé"][f"{_k}_norm"][0])
+    _ecart = anom_s5["écarts"]["test"]
+    mo.md(f"""
     **Votre réponse :** dans quels cas le deep learning a-t-il nettement gagné, dans quels cas la méthode
     classique a-t-elle fait jeu égal ou mieux ? Proposez une règle pratique pour décider, au début d'un
     projet, s'il faut investir dans un réseau de neurones.
 
-    ...
+    Le deep learning a nettement gagné sur les images, et la méthode classique a fait jeu égal ou mieux sur les séries du
+    transformateur.
+
+    Au TD 1, le réseau affiné classe correctement {_p(_td1["réseau"])} des images de test, contre {_p(_td1["classique"])}
+    pour les histogrammes de gradients et de couleurs suivis d'un SVM. Au TD 2, le détecteur retrouve {_p(_td2["réseau"])}
+    des casques du test contre {_p(_td2["classique"][3:])} pour la détection par la couleur, soit {_td2["écart"][0]} points
+    de plus ({_td2["écart"][1]} à {_td2["écart"][2]}). Lui seul détecte une tête nue, avec un rappel de
+    {_p(_td2["tête nue"])}.
+
+    Ici, la Ridge n'est battue par aucun réseau. Sur le test, elle devance de
+    {_ic(comparaison_s4[f"{_meilleur}_norm"]["écarts"]["test"]["ridge"], 3)} °C le {_meilleur} normalisé, le meilleur réseau
+    de la validation, entraîné sur {materiel}. Pour les anomalies, l'autoencodeur fait jeu égal avec l'ACP, avec un écart
+    d'AP de {_ic(_ecart["autoencodeur - ACP"], 3)} sur le test, et ne devance clairement qu'Isolation Forest, de
+    {_ic(_ecart["autoencodeur - Isolation Forest"], 3)}.
+
+    J'investirais donc dans un réseau quand le signal se cache dans des données brutes que des caractéristiques faites à la
+    main décrivent mal, comme des pixels, et que les exemples étiquetés sont assez nombreux. Pour quelques séries numériques
+    très persistantes, je commencerais par une méthode classique réglée sérieusement, que je garderais comme référence.
     """)
     return
 
