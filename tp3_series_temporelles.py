@@ -842,8 +842,7 @@ def _(nn, torch):
 
         def forward(self, x):  # x : (lot, canaux, temps)
             """Convolution qui conserve la longueur et ne regarde jamais le futur."""
-            # TODO 4
-            raise NotImplementedError("À compléter")
+            return self.conv(torch.nn.functional.pad(x, (self.marge, 0)))  # zéros dans le passé
     return (ConvCausale,)
 
 
@@ -903,8 +902,7 @@ def _(mo):
 @app.function
 def decouper_en_patches(x, taille, pas):
     """(lot, longueur) -> (lot, n_patches, taille)."""
-    # TODO 5
-    raise NotImplementedError("À compléter")
+    return x.unfold(1, taille, pas)
 
 
 @app.cell(hide_code=True)
@@ -964,8 +962,8 @@ def _(nn):
 
         def forward(self, x):  # x : (lot, longueur)
             """Le modèle interne prédit des écarts par rapport à la dernière valeur observée."""
-            # TODO 6
-            raise NotImplementedError("À compléter")
+            dernier = x[:, -1:]
+            return self.modele(x - dernier) + dernier  # x reste intact
     return (PrevisionNormalisee,)
 
 
@@ -1097,6 +1095,190 @@ def _(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(PrevisionNormalisee, X_tr, X_va, Y_tr, Y_va, ecart_ot, np, torch, tp):
+    def entrainer_graine(classe, normaliser, graine):
+        """J'entraîne le réseau comme la cellule de base, avec la graine donnée et 6 époques, et je renvoie sa MAE de
+        validation en °C, sa meilleure époque, sa durée en secondes et ses prévisions de validation."""
+        tp.fixer_graine(graine)
+        modele = PrevisionNormalisee(classe()) if normaliser else classe()
+        modele, historique = tp.entrainer_prevision(modele, X_tr, Y_tr, X_va, Y_va, epoques=6)
+        with torch.no_grad():
+            prevision = modele(torch.as_tensor(X_va, dtype=torch.float32).to(tp.appareil())).cpu().numpy()
+        return (float(np.abs(prevision - Y_va).mean() * ecart_ot), int(np.argmin(historique["val"])),
+                float(historique["duree"]), prevision)
+    return (entrainer_graine,)
+
+
+@app.cell(hide_code=True)
+def _(np, time, torch):
+    def mediane_ms(fonction, repetitions=200):
+        """Sur un seul thread du CPU, j'appelle la fonction une fois pour la chauffer, puis je renvoie la médiane en
+        millisecondes de repetitions appels, et je remets le nombre de threads d'origine."""
+        from threadpoolctl import threadpool_limits
+
+        threads = torch.get_num_threads()
+        limite = threadpool_limits(1)  # NumPy et scikit-learn aussi
+        torch.set_num_threads(1)
+        try:
+            fonction()
+            durees = []
+            for _ in range(repetitions):
+                debut = time.perf_counter()
+                fonction()
+                durees.append(time.perf_counter() - debut)
+            return 1000 * float(np.median(durees))
+        finally:
+            limite.restore_original_limits()
+            torch.set_num_threads(threads)
+    return (mediane_ms,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(tp):
+    # Je nomme en français le matériel des entraînements
+    materiel = {"mps": "la puce graphique de mon Mac", "cuda": "la carte graphique", "xpu": "la carte graphique",
+                "cpu": "le processeur"}[tp.appareil().type]
+    return (materiel,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    # Je crée le bouton des entraînements par graine
+    bouton_graines = mo.ui.run_button(label="Entraîner les réseaux et l'autoencodeur sur 5 graines (environ 3 minutes)")
+    bouton_graines
+    return (bouton_graines,)
+
+
+@app.cell(hide_code=True)
+def _(
+    A_tr,
+    A_va,
+    AutoencodeurConv,
+    PrevisionLSTM,
+    PrevisionPatchTST,
+    PrevisionTCN,
+    bouton_graines,
+    entrainer_graine,
+    erreur_reconstruction,
+    mo,
+    np,
+    tp,
+    y_anomalie_va,
+):
+    # Je mesure la dispersion des réseaux et de l'autoencodeur selon la graine, sur la validation seulement
+    from sklearn.metrics import average_precision_score as _precision_moyenne
+
+    _noms = [f"{_n}_{_s}" for _s in ("brut", "norm") for _n in ("LSTM", "TCN", "PatchTST")]
+    _cache = tp.charger_cache("tp3_graines_s4_6ep")
+    if _cache is None:
+        mo.stop(not tp.lance(bouton_graines), mo.md("Cliquez sur le bouton pour lancer les entraînements par graine (environ 3 minutes)."))
+        _classes = {"LSTM": PrevisionLSTM, "TCN": PrevisionTCN, "PatchTST": PrevisionPatchTST}
+        _runs = [(_k, _g) for _k in _noms for _g in range(5)]
+        _sorties = [entrainer_graine(_classes[_k.split("_")[0]], _k.endswith("norm"), _g)
+                    for _k, _g in mo.status.progress_bar(_runs, title="Réseaux, graines 0 à 4")]
+        _aps = []
+        for _g in mo.status.progress_bar(range(1, 5), title="Autoencodeur, graines 1 à 4"):
+            tp.fixer_graine(_g)  # avant la création du modèle
+            _ae, _ = tp.entrainer_autoencodeur(AutoencodeurConv(A_tr.shape[2]), A_tr, epoques=30)
+            _aps.append(_precision_moyenne(y_anomalie_va, erreur_reconstruction(_ae, A_va)))
+        tp.sauver_cache("tp3_graines_s4_6ep", mae_val=np.array([_s[0] for _s in _sorties]).reshape(6, 5),
+                        meilleure_epoque=np.array([_s[1] for _s in _sorties]).reshape(6, 5),
+                        duree=np.array([_s[2] for _s in _sorties]).reshape(6, 5),
+                        pred_va=np.stack([_s[3] for _s, (_, _g) in zip(_sorties, _runs) if _g == 0]),
+                        ap_autoencodeur=np.array(_aps))
+        _cache = tp.charger_cache("tp3_graines_s4_6ep")
+    graines_s4 = {_cle: dict(zip(_noms, _cache[_cle])) for _cle in ("mae_val", "meilleure_epoque", "duree", "pred_va")}
+    graines_s4["ap autoencodeur"] = _cache["ap_autoencodeur"]
+    graines_s4["résumé"] = {_k: (float(_m.mean()), float(_m.std(ddof=1)), float(_m.min()), float(_m.max()))
+                            for _k, _m in graines_s4["mae_val"].items()}
+    graines_s4["ordre normalisé"] = [sorted(("LSTM", "TCN", "PatchTST"), key=lambda n: graines_s4["mae_val"][f"{n}_norm"][_g])
+                                     for _g in range(5)]
+    return (graines_s4,)
+
+
+@app.cell(hide_code=True)
+def _(
+    Y_te,
+    Y_va,
+    base_s3,
+    ecart_ot,
+    graines_s4,
+    intervalle_blocs,
+    mo,
+    np,
+    predictions_deep,
+    tp,
+):
+    # Je compare chaque réseau de base à la naïve et à la ridge, sur la validation et sur le test
+    _libelles = {"brut": "sans normalisation par fenêtre", "norm": "avec normalisation par fenêtre"}
+    _caches = {f"{_n}_{_s}": tp.charger_cache(f"tp3_prev_{_n}_{_s}") for _s in _libelles for _n in ("LSTM", "TCN", "PatchTST")}
+    _manque = [f"{_k.split('_')[0]} {_libelles[_k.split('_')[1]]}" for _k, _c in _caches.items()
+               if _c is None or int(_c["epoques"]) != 6]
+    mo.stop(bool(_manque), mo.callout(mo.md(
+        "Comparaison en attente. Lancez l'entraînement de base avec 6 époques pour : " + ", ".join(_manque)
+        + ". La case de normalisation reste décochée pour les réseaux sans normalisation et cochée pour les autres."), kind="warn"))
+
+    def _erreur(prevision, cible):
+        return np.abs(prevision - cible).mean(1) * ecart_ot
+
+    _cibles = {"validation": Y_va, "test": Y_te}
+    _ref = {_p: {_m: _erreur(base_s3["prévisions"][_p][_m], _y) for _m in ("naïve", "ridge")} for _p, _y in _cibles.items()}
+    comparaison_s4, _erreurs_test = {}, {}
+    for _k, _c in _caches.items():
+        _n, _s = _k.split("_")
+        _e = {"validation": _erreur(graines_s4["pred_va"][_k], Y_va), "test": _erreur(predictions_deep[f"{_n}, {_libelles[_s]}"], Y_te)}
+        comparaison_s4[_k] = {
+            "mae": {_p: float(_v.mean()) for _p, _v in _e.items()},
+            "écarts": {_p: {_m: (float((_e[_p] - _ref[_p][_m]).mean()),
+                                 *intervalle_blocs(lambda i: (_e[_p][i] - _ref[_p][_m][i]).mean(), len(_e[_p]), 168))
+                            for _m in ("naïve", "ridge")} for _p in _e},
+            "paramètres": int(_c["params"]), "durée": float(_c["duree"]), "époques": int(_c["epoques"]),
+        }
+        _erreurs_test[_k] = _e["test"]
+    comparaison_s4["gain normalisation"] = {
+        _n: (float((_erreurs_test[f"{_n}_brut"] - _erreurs_test[f"{_n}_norm"]).mean()),
+             *intervalle_blocs(lambda i: (_erreurs_test[f"{_n}_brut"][i] - _erreurs_test[f"{_n}_norm"][i]).mean(), len(Y_te), 168))
+        for _n in ("LSTM", "TCN", "PatchTST")}
+    return (comparaison_s4,)
+
+
+@app.cell(hide_code=True)
+def _(base_s3, graines_s4, materiel, mo, np, plt):
+    # Je trace la MAE de validation de chaque réseau pour les cinq graines, sans et avec normalisation
+    _fig, _ax = plt.subplots(figsize=(7, 3.4))
+    for _i, _n in enumerate(("LSTM", "TCN", "PatchTST")):
+        for _dx, _s, _c, _lib in ((-0.12, "brut", "tab:purple", "sans normalisation"), (0.12, "norm", "tab:green", "avec normalisation")):
+            _ax.scatter(np.full(5, _i + _dx), graines_s4["mae_val"][f"{_n}_{_s}"], color=_c, s=18, label=_lib if _i == 0 else None)
+    _ax.axhline(base_s3["mae"]["validation"]["naïve"][0], color="gray", ls="--", lw=1, label="naïve")
+    _ax.axhline(base_s3["mae"]["validation"]["ridge"][0], color="black", ls=":", lw=1, label="ridge")
+    _ax.set_xticks(range(3), ["LSTM", "TCN", "PatchTST"])
+    _ax.set_xlabel("réseau")
+    _ax.set_ylabel("MAE de validation (°C)")
+    _ax.set_title("MAE de validation des réseaux pour les graines 0 à 4", fontsize=9)
+    _ax.legend(fontsize=7)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(f"Un point par graine, chaque réseau entraîné 6 époques sur {materiel} avec les réglages fournis. "
+                           "La graine 0 refait exactement son entraînement.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Questions**
 
     1. Sans normalisation par fenêtre, les réseaux battent-ils la prévision naïve ? Et avec ?
@@ -1109,14 +1291,110 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(X_tr, Y_tr, mediane_ms):
+    # Je mesure le temps d'ajustement de la Ridge sur un seul fil du CPU
+    from sklearn.linear_model import Ridge as _Regression
+
+    ajustement_ridge_ms = mediane_ms(lambda: _Regression(alpha=10).fit(X_tr, Y_tr), repetitions=20)
+    return (ajustement_ridge_ms,)
+
+
+@app.cell(hide_code=True)
+def _(
+    X_tr,
+    ajustement_ridge_ms,
+    base_s3,
+    comparaison_s4,
+    entier_fr,
+    explo_s2,
+    graines_s4,
+    intervalle_fr,
+    materiel,
+    mo,
+    nombre_fr,
+):
+    # J'insère dans mes réponses les erreurs des réseaux, de la naïve et de la Ridge
+    _n, _ic, _e = nombre_fr, intervalle_fr, entier_fr
+    _oppose = lambda t: (-t[0], -t[2], -t[1])
+    _c, _r, _b, _mv = comparaison_s4, graines_s4["résumé"], base_s3["mae"], graines_s4["mae_val"]
+    _reseaux = ("LSTM", "TCN", "PatchTST")
+    _avec = {"LSTM": "le LSTM", "TCN": "le TCN", "PatchTST": "PatchTST"}
+    _de = {"LSTM": "du LSTM", "TCN": "du TCN", "PatchTST": "de PatchTST"}
+    _gagnent = [_k for _k in _reseaux if _c[f"{_k}_norm"]["écarts"]["test"]["naïve"][2] < 0]
+    _brut = [_m for _k in _reseaux for _m in _mv[f"{_k}_brut"]]
+    _tous = [_m for _v in _mv.values() for _m in _v]
+    _norm_te = [_c[f"{_k}_norm"]["mae"]["test"] for _k in _reseaux]
+    _meilleur = min(_reseaux, key=lambda _k: _r[f"{_k}_norm"][0])
+    _ordre = graines_s4["ordre normalisé"]
+    _ecarts_graine = [_mv[f"{_b2}_norm"][_g] - _mv[f"{_a}_norm"][_g] for _g in range(len(_ordre))
+                      for _a, _b2 in (("TCN", "PatchTST"), ("PatchTST", "LSTM"))]
+    _d = lambda k, p, m, dec=2: _ic(_c[k]["écarts"][p][m], dec)
+    _gn = _c["gain normalisation"]
+    _durees = [_c[f"{_k}_{_s}"]["durée"] for _k in _reseaux for _s in ("brut", "norm")]
+    mo.md(f"""
     **Votre réponse :**
 
-    1. ...
-    2. ...
-    3. ...
+    #### 1
+
+    Sur la validation, tous les réseaux battent la prévision naïve, avec ou sans normalisation par fenêtre. Sur le test,
+    sans normalisation, aucun ne la bat. Avec elle, {" et ".join(_avec[_k] for _k in _gagnent)} la battent de peu, et le
+    gain {" et ".join(_de[_k] for _k in _reseaux if _k not in _gagnent)} n'est pas établi.
+
+    Les {len(_brut)} entraînements sans normalisation, {len(_ordre)} graines par réseau, ont une MAE de validation de
+    {_n(min(_brut))} à {_n(max(_brut))} °C, sous les {_n(_b["validation"]["naïve"][0])} °C de la naïve (second graphique de
+    cette étape). Sur le test, avec la graine 0 fournie entraînée sur {materiel}, leurs écarts appariés à la naïve valent
+    {_d("LSTM_brut", "test", "naïve")} °C pour le LSTM, {_d("TCN_brut", "test", "naïve")} pour le TCN et
+    {_d("PatchTST_brut", "test", "naïve")} pour PatchTST. Avec la normalisation, ces écarts deviennent
+    {_d("LSTM_norm", "test", "naïve", 3)}, {_d("TCN_norm", "test", "naïve", 3)} et {_d("PatchTST_norm", "test", "naïve", 3)} °C.
+
+    Le test est bien plus froid que la validation, puisque {_e(explo_s2["fenêtres sous la validation"][0])} de ses
+    {_e(explo_s2["fenêtres sous la validation"][1])} fenêtres ont une moyenne plus basse que la plus froide des fenêtres de
+    validation. Un réseau qui reçoit la fenêtre brute prédit des niveaux appris sur des mois plus chauds, alors qu'un réseau
+    normalisé ne voit que la forme de la fenêtre et prédit un écart au présent. La validation, proche des niveaux de
+    l'entraînement, ne révèle donc pas l'échec des réseaux bruts.
+
+    Le prétraitement compte bien plus que l'architecture. Sur le test, la normalisation abaisse la MAE de
+    {_ic(_gn["LSTM"])} °C pour le LSTM, de {_ic(_gn["TCN"])} °C pour le TCN et de {_ic(_gn["PatchTST"])} °C pour PatchTST,
+    alors qu'une fois normalisés, les trois réseaux ne diffèrent que de {_n(max(_norm_te) - min(_norm_te), 3)} °C.
+
+    #### 2
+
+    Je retiens la régression Ridge, choisie sur la validation. Sa MAE de validation, {_ic(_b["validation"]["ridge"], 3)} °C,
+    est plus basse que celle de {sum(_m > _b["validation"]["ridge"][0] for _m in _tous)} des {len(_tous)} entraînements de
+    réseaux, dont le meilleur atteint {_n(min(_tous), 3)} °C. À la graine 0, son avance sur le meilleur réseau de la
+    validation, {_avec[_meilleur]} normalisé, vaut {_d(f"{_meilleur}_norm", "validation", "ridge", 3)} °C et n'est donc pas
+    établie sur la validation. Sur le test, elle l'est, avec {_d(f"{_meilleur}_norm", "test", "ridge", 3)} °C d'avance sur
+    ce même réseau.
+
+    Elle coûte bien moins cher. Elle compte {_e(base_s3["paramètres ridge"])} paramètres, contre
+    {_e(_c["LSTM_norm"]["paramètres"])} pour le LSTM, {_e(_c["TCN_norm"]["paramètres"])} pour le TCN et
+    {_e(_c["PatchTST_norm"]["paramètres"])} pour PatchTST. Elle s'ajuste en {_n(ajustement_ridge_ms, 1)} ms en médiane sur un
+    fil du processeur, quand chaque réseau a demandé de {_n(min(_durees), 1)} à {_n(max(_durees), 1)} s d'entraînement sur
+    {materiel}, temps mesuré sur un seul entraînement par réseau. Les deux mesures ne viennent pas du même matériel, ce qui
+    empêche d'en tirer un rapport précis.
+
+    Le tableau fourni est trié selon la MAE de test, ce qui reviendrait à choisir le modèle sur le test. Ici, le choix ne
+    change pas, puisque la Ridge est aussi la meilleure sur la validation.
+
+    #### 3
+
+    Non, PatchTST ne fait pas mieux que les deux autres réseaux. Sur la validation, il se classe deuxième dans
+    {sum(_o == ["TCN", "PatchTST", "LSTM"] for _o in _ordre)} graines sur {len(_ordre)}, derrière le TCN et devant le LSTM.
+
+    Les écarts sont petits mais de même signe dans ces graines. Sur la validation, la MAE va de
+    {_n(_r["TCN_norm"][2], 3)} à {_n(_r["TCN_norm"][3], 3)} °C pour le TCN, de {_n(_r["PatchTST_norm"][2], 3)} à
+    {_n(_r["PatchTST_norm"][3], 3)} °C pour PatchTST et de {_n(_r["LSTM_norm"][2], 3)} à {_n(_r["LSTM_norm"][3], 3)} °C pour
+    le LSTM, et l'écart entre deux réseaux voisins varie de {_n(min(_ecarts_graine), 3)} à {_n(max(_ecarts_graine), 3)} °C
+    d'une graine à l'autre. Ces mesures viennent de {materiel}, où deux entraînements de même graine donnent exactement le
+    même résultat. Sur le test, seule la graine 0 fournie existe, et les trois réseaux normalisés n'y diffèrent que de
+    {_n(max(_norm_te) - min(_norm_te), 3)} °C.
+
+    Je m'attends à ce qu'un Transformer à patches prenne l'avantage avec beaucoup plus de données. Ici, une seule série et
+    ses {_e(len(X_tr))} fenêtres d'entraînement nourrissent les {_e(_c["PatchTST_norm"]["paramètres"])} paramètres de
+    PatchTST, alors que cette architecture a été conçue pour apprendre sur de nombreuses séries et de longs historiques. Il
+    pourrait aussi gagner sur des horizons plus longs, où l'attention entre des patches éloignés a davantage de liens à
+    exploiter.
     """)
     return
 
@@ -1247,8 +1525,10 @@ def _(mo):
 def _(torch):
     def erreur_reconstruction(modele, X):
         """Une erreur quadratique moyenne par fenêtre : tableau numpy de forme (N,)."""
-        # TODO 7
-        raise NotImplementedError("À compléter")
+        appareil = next(modele.parameters(), torch.empty(0)).device  # modèle sans poids : cpu
+        x = torch.as_tensor(X, dtype=torch.float32).to(appareil)
+        with torch.no_grad():
+            return ((modele(x) - x) ** 2).mean(dim=(1, 2)).cpu().numpy()
     return (erreur_reconstruction,)
 
 
@@ -1279,8 +1559,11 @@ def _(mo):
 def _(np):
     def precision_rappel(scores, etiquettes, seuil):
         """Renvoie (precision, rappel) pour les alertes scores > seuil."""
-        # TODO 8
-        raise NotImplementedError("À compléter")
+        alertes, vraies = np.asarray(scores) > seuil, np.asarray(etiquettes) == 1
+        justes = int((alertes & vraies).sum())
+        precision = justes / int(alertes.sum()) if alertes.any() else 0.0
+        rappel = justes / int(vraies.sum()) if vraies.any() else 0.0
+        return precision, rappel
     return (precision_rappel,)
 
 
@@ -1337,6 +1620,75 @@ def _(
     _fig.tight_layout()
     mo.hstack([_fig, tp.tableau(_table, mo)], justify="start", gap=2, widths=[1, 1.4])
     return scores_anomalie, scores_validation
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def fenetres_evenement(evenement, n_fenetres, pas=12, taille=48):
+        """Je renvoie les indices des fenêtres qui touchent l'événement, la fenêtre j couvrant les lignes pas * j à
+        pas * j + taille - 1."""
+        debut, fin = evenement["début"], evenement["début"] + evenement["durée"]
+        return [j for j in range(n_fenetres) if pas * j < fin and pas * j + taille > debut]
+    return (fenetres_evenement,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    A_tr,
+    A_va,
+    fenetres_evenement,
+    intervalle_blocs,
+    scores_anomalie,
+    scores_validation,
+    serie_te,
+    serie_va,
+    tp,
+    y_anomalie,
+    y_anomalie_va,
+):
+    # Je mesure les trois détecteurs sur la validation et sur le test, et les fenêtres que touche chaque événement
+    from sklearn.metrics import average_precision_score as _ap
+
+    _classiques_va = tp.scores_classiques(A_tr, A_va)
+    _scores = {
+        "validation": {"autoencodeur": scores_validation, "ACP": _classiques_va["PCA (classique)"],
+                       "Isolation Forest": _classiques_va["Isolation Forest (classique)"]},
+        "test": {"autoencodeur": scores_anomalie["Autoencodeur (deep learning)"], "ACP": scores_anomalie["PCA (classique)"],
+                 "Isolation Forest": scores_anomalie["Isolation Forest (classique)"]},
+    }
+    _etiquettes = {"validation": y_anomalie_va, "test": y_anomalie}
+    _evenements = {"validation": tp.injecter_anomalies(serie_va, n_evenements=12, graine=1)[2],
+                   "test": tp.injecter_anomalies(serie_te, n_evenements=12, graine=0)[2]}
+    _ap_ic, _ecarts = {}, {}
+    for _p, _s in _scores.items():
+        _y = _etiquettes[_p]
+        _ap_ic[_p] = {_d: (float(_ap(_y, _v)), *intervalle_blocs(lambda i: _ap(_y[i], _v[i]), len(_y), 8)) for _d, _v in _s.items()}
+        _ecarts[_p] = {f"autoencodeur - {_d}": (_ap_ic[_p]["autoencodeur"][0] - _ap_ic[_p][_d][0],
+                                                *intervalle_blocs(lambda i: _ap(_y[i], _s["autoencodeur"][i]) - _ap(_y[i], _s[_d][i]), len(_y), 8))
+                       for _d in ("ACP", "Isolation Forest")}
+        for _e in _evenements[_p]:
+            _e["fenêtres"] = fenetres_evenement(_e, len(_y))
+    anom_s5 = {
+        "scores": _scores, "ap": _ap_ic, "écarts": _ecarts, "événements": _evenements,
+        "anormales": {_p: (int(_y.sum()), len(_y), float(_y.mean())) for _p, _y in _etiquettes.items()},
+    }
+    return (anom_s5,)
 
 
 @app.cell(hide_code=True)
