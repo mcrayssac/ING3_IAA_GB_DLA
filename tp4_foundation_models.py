@@ -231,8 +231,10 @@ def _(mo):
 def _(np):
     def similarite_cosinus(A, B):
         """A : (n, d), B : (m, d) -> tableau (n, m) des similarités cosinus."""
-        # TODO 1
-        raise NotImplementedError("À compléter")
+        A, B = np.asarray(A), np.asarray(B)
+        A = A / np.linalg.norm(A, axis=1, keepdims=True)
+        B = B / np.linalg.norm(B, axis=1, keepdims=True)
+        return A @ B.T
     return (similarite_cosinus,)
 
 
@@ -262,8 +264,10 @@ def _(mo):
 def _(np, similarite_cosinus):
     def classer_zero_shot(emb_images, emb_textes, temperature=100):
         """Probabilité de chaque classe pour chaque image : softmax(temperature x cosinus)."""
-        # TODO 2
-        raise NotImplementedError("À compléter")
+        logits = temperature * similarite_cosinus(emb_images, emb_textes)
+        logits = logits - logits.max(axis=1, keepdims=True)   # évite le dépassement de exp
+        e = np.exp(logits)
+        return e / e.sum(axis=1, keepdims=True)
     return (classer_zero_shot,)
 
 
@@ -357,22 +361,338 @@ def _(accuracy_zero_shot, bouton_mesure, mo, tp):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def nombre_fr(valeur, decimales=2):
+        """Je renvoie le nombre écrit à la française, avec une virgule et le nombre de décimales demandé."""
+        return f"{valeur:.{decimales}f}".replace(".", ",").replace("-", "−")
+    return (nombre_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def intervalle_fr(triplet, decimales=2):
+        """Je renvoie une valeur suivie de son intervalle entre parenthèses, à partir du triplet (valeur, bas, haut)."""
+        valeur, bas, haut = triplet
+        return f"{nombre_fr(valeur, decimales)} ({nombre_fr(bas, decimales)} à {nombre_fr(haut, decimales)})"
+    return (intervalle_fr,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def entier_fr(valeur):
+        """Je renvoie l'entier avec une espace fine entre les milliers."""
+        return f"{int(valeur):,}".replace(",", " ")
+    return (entier_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def compte_fr(compte):
+        """Je renvoie un compte k sur n suivi de son intervalle exact en pourcentage, à partir du tuple (k, n, bas, haut)."""
+        k, n, bas, haut = compte
+        milliers = lambda x: f"{int(x):,}".replace(",", "\u202f")
+        return f"{milliers(k)} sur {milliers(n)} ({nombre_fr(100 * bas, 1)} à {nombre_fr(100 * haut, 1)} %)"
+    return (compte_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def pourcent_fr(triplet, decimales=1):
+        """Je renvoie une proportion et son intervalle en pour cent, à partir du triplet (valeur, bas, haut)."""
+        valeur, bas, haut = (100 * x for x in triplet)
+        return f"{nombre_fr(valeur, decimales)} % ({nombre_fr(bas, decimales)} à {nombre_fr(haut, decimales)})"
+    return (pourcent_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def ecart_fr(triplet, decimales=1, echelle=100):
+        """Je renvoie un écart signé et son intervalle, en points de pourcentage par défaut, à partir du triplet
+        (valeur, bas, haut)."""
+        def signe(x):
+            return ("+" if x >= 0 else "") + nombre_fr(echelle * x, decimales)
+
+        valeur, bas, haut = triplet
+        return f"{signe(valeur)} ({signe(bas)} à {signe(haut)})"
+    return (ecart_fr,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def intervalle_photos(statistique, groupes):
+        """Je tire 2 000 fois les groupes avec remise (les photos, les scènes ou les graines), avec un générateur neuf de
+        graine 0, je recalcule la statistique sur les indices de tous les éléments des groupes tirés et je renvoie ses
+        percentiles 2,5 et 97,5. Les groupes sont pris dans l'ordre trié de leurs identifiants."""
+        groupes = np.asarray(groupes)
+        _, inverse = np.unique(groupes, return_inverse=True)
+        n = int(inverse.max()) + 1
+        rng = np.random.default_rng(0)
+        valeurs = []
+        for _ in range(2000):
+            multiplicite = np.bincount(rng.integers(0, n, n), minlength=n)
+            valeurs.append(statistique(np.repeat(np.arange(len(groupes)), multiplicite[inverse])))
+        return float(np.percentile(valeurs, 2.5)), float(np.percentile(valeurs, 97.5))
+    return (intervalle_photos,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def intervalle_exact(k, n):
+        """Je renvoie l'intervalle exact de Clopper-Pearson à 95 % d'une proportion de k succès sur n."""
+        from scipy.stats import beta
+
+        bas = 0.0 if k == 0 else float(beta.ppf(0.025, k, n - k + 1))
+        haut = 1.0 if k == n else float(beta.ppf(0.975, k + 1, n - k))
+        return bas, haut
+    return (intervalle_exact,)
+
+
+@app.cell(hide_code=True)
+def _(np, tp):
+    def sources_vignettes(dossier, y_vignettes):
+        """Je refais les boucles et le tirage de tp.vignettes_ppe pour retrouver la photo, la boîte et la partie (test
+        ou validation) de chaque vignette, je vérifie que les classes obtenues sont celles de base, et je renvoie ces
+        informations avec le numéro de chaque photo dans l'ordre de leurs chemins."""
+        par_classe = {c: [] for c in range(5)}
+        for partie in ("test", "val"):
+            for chemin in tp.lister_images(dossier, partie):
+                boites, classes = tp.lire_annotations(chemin)
+                for b, c in zip(boites, classes):
+                    if c < 5 and b[2] - b[0] >= 32 and b[3] - b[1] >= 32:
+                        par_classe[int(c)].append((str(chemin), b.copy(), partie))
+        rng = np.random.default_rng(0)
+        lignes, etiquettes = [], []
+        for c, liste in par_classe.items():
+            for i in rng.permutation(len(liste))[:110]:
+                lignes.append(liste[i])
+                etiquettes.append(c)
+        assert np.array_equal(etiquettes, y_vignettes), "les classes diffèrent de celles de tp.vignettes_ppe"
+        chemins = [ligne[0] for ligne in lignes]
+        return {"chemin": chemins, "photo": np.unique(chemins, return_inverse=True)[1],
+                "boite": np.stack([ligne[1] for ligne in lignes]), "partie": np.array([ligne[2] for ligne in lignes])}
+    return (sources_vignettes,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    classer_zero_shot,
+    clip_modele,
+    clip_tokeniseur,
+    dossier_ppe,
+    emb_vignettes,
+    intervalle_photos,
+    mo,
+    np,
+    ok_todo2,
+    sources_vignettes,
+    tp,
+    y_vignettes,
+):
+    # Je mesure les cinq formulations candidates sur les vignettes de réglage
+    tp.bloquer_si(not ok_todo2, mo, "Terminez le TODO 2 d'abord.")
+    _mots = ["helmet", "gloves", "vest", "boots", "goggles"]
+    _fr = ["casque", "gants", "gilet", "bottes", "lunettes"]
+    _candidates = {
+        "mots seuls, en anglais": _mots,
+        "« a photo of a ... »": ["a photo of a " + _m for _m in _mots],
+        "descriptions précises": ["a hard hat", "a pair of work gloves", "a high-visibility vest",
+                                  "a pair of safety boots", "a pair of safety goggles"],
+        "en français": _fr,
+        "« safety ... »": ["safety " + _m for _m in _mots],
+    }
+    _sources = sources_vignettes(dossier_ppe, y_vignettes)
+    _photo = _sources["photo"]
+    _reglage = np.arange(len(y_vignettes)) % 2 == 0
+
+    def _predire(phrases):
+        _textes = tp.encoder_textes(clip_modele, clip_tokeniseur, phrases)
+        return classer_zero_shot(emb_vignettes, _textes).argmax(axis=1)
+
+    def _moyenne(valeurs):
+        _v = np.asarray(valeurs, dtype=float)[_reglage]
+        return (float(_v.mean()), *intervalle_photos(lambda i: _v[i].mean(), _photo[_reglage]))
+
+    _predictions = {_nom: _predire(_p) for _nom, _p in _candidates.items()}
+    _justes = {_nom: _p == y_vignettes for _nom, _p in _predictions.items()}
+    _resultats = {}
+    for _nom, _j in _justes.items():
+        _par_classe = np.array([_j[_reglage & (y_vignettes == _k)].mean() for _k in range(5)])
+        _resultats[_nom] = {"phrases": _candidates[_nom], "accuracy": _moyenne(_j),
+                            "équilibrée": float(_par_classe.mean()), "par classe": _par_classe}
+    _retenue = max(_resultats, key=lambda _n: (_resultats[_n]["accuracy"][0], _resultats[_n]["équilibrée"]))  # puis l'équilibrée
+    _base = _justes["mots seuls, en anglais"].astype(float)
+    _r = _justes[_retenue].astype(float)
+    _une_photo = _predire(["une photo de " + _m for _m in _fr]) == y_vignettes
+    _lunettes = _reglage & (y_vignettes == 4)
+    _ph_r, _ph_c = set(_photo[_reglage]), set(_photo[~_reglage])
+    _couples = set(zip(_photo[_reglage], y_vignettes[_reglage]))
+    _parts_base = []  # tirages de base, moitié écartée
+    for _k in [1, 2, 5, 10, 20]:
+        for _graine in range(5):
+            _rng = np.random.default_rng(_graine)
+            _tr = np.concatenate([_rng.choice(np.flatnonzero(y_vignettes == _c), _k, replace=False) for _c in range(5)])
+            _parts_base.append((~_reglage[_tr]).mean())
+    zs_s2 = {
+        "candidates": _resultats,
+        "retenue": _retenue,
+        "contre mots seuls": {_n: _moyenne(_j - _base) for _n, _j in _justes.items() if _n != "mots seuls, en anglais"},
+        "contre retenue": {_n: _moyenne(_r - _j) for _n, _j in _justes.items() if _n != _retenue},
+        "une photo de": {"accuracy": _moyenne(_une_photo),
+                         "contre a photo of": _moyenne(_une_photo.astype(float) - _justes["« a photo of a ... »"])},
+        "lunettes": {"justes": int(_justes[_retenue][_lunettes].sum()), "total": int(_lunettes.sum()),
+                     "justes mots seuls": int(_justes["mots seuls, en anglais"][_lunettes].sum()),
+                     "prises pour": np.bincount(_predictions[_retenue][_lunettes], minlength=5)},
+        "partage": {"photos": len(set(_photo)), "photos des deux moitiés": len(_ph_r & _ph_c),
+                    "vignettes de réglage": int(_reglage.sum()), "vignettes mises de côté": int((~_reglage).sum()),
+                    "part de base mise de côté": float(np.mean(_parts_base)),
+                    "même photo": int(sum(_p in _ph_r for _p in _photo[~_reglage])),
+                    "même photo et même classe": int(sum((_p, _c) in _couples
+                                                         for _p, _c in zip(_photo[~_reglage], y_vignettes[~_reglage])))},
+        "justes": _justes,
+        "prédictions": _predictions,
+        "sources": _sources,
+        "réglage": _reglage,
+    }
+    return (zs_s2,)
+
+
+@app.cell(hide_code=True)
+def _(bouton_mesure, intervalle_exact, intervalle_photos, np, prompts, tp, y_vignettes, zs_s2):
+    # Après le clic de base, je mesure ma formulation retenue sur les vignettes mises de côté
+    if not tp.lance(bouton_mesure):
+        retenu_s2 = None
+    else:
+        _reglage = zs_s2["réglage"]
+        _cote = ~_reglage
+        _photo = zs_s2["sources"]["photo"]
+
+        def _mesure(nom):
+            _v = zs_s2["justes"][nom].astype(float)
+            _vc = _v[_cote]
+            _par_classe = np.array([_vc[y_vignettes[_cote] == _k].mean() for _k in range(5)])
+            _lun = _cote & (y_vignettes == 4)
+            _k, _n = int(zs_s2["justes"][nom][_lun].sum()), int(_lun.sum())
+            return {
+                "accuracy": (float(_vc.mean()), *intervalle_photos(lambda i: _vc[i].mean(), _photo[_cote])),
+                "par classe": _par_classe,
+                "équilibrée": float(_par_classe.mean()),
+                "lunettes": (_k, _n, *intervalle_exact(_k, _n)),
+                "lunettes prises pour": np.bincount(zs_s2["prédictions"][nom][_lun], minlength=5),
+                "écart avec le réglage": (float(_vc.mean() - _v[_reglage].mean()),
+                                          *intervalle_photos(lambda i: _v[i][_cote[i]].mean() - _v[i][_reglage[i]].mean(),
+                                                             _photo)),
+            }
+
+        _lignes = [_l.strip() for _l in prompts.value.splitlines() if _l.strip()]
+        retenu_s2 = {
+            "retenue": _mesure(zs_s2["retenue"]),
+            "mots seuls": _mesure("mots seuls, en anglais"),
+            "zone de texte conforme": _lignes == zs_s2["candidates"][zs_s2["retenue"]]["phrases"],
+        }
+    return (retenu_s2,)
+
+
+@app.cell(hide_code=True)
+def _(compte_fr, ecart_fr, intervalle_exact, mo, nombre_fr, pourcent_fr, retenu_s2, zs_s2):
+    # J'insère dans ma réponse les chiffres des formulations
+    _c, _cm, _cr = zs_s2["candidates"], zs_s2["contre mots seuls"], zs_s2["contre retenue"]
+    _lignes = "\n    ".join(f"| {_n} | {pourcent_fr(_v['accuracy'])} |" for _n, _v in _c.items())
+    _question = f"""
     **Votre réponse :** notez les formulations essayées et leur score. Laquelle marche le mieux ? Pourquoi la
     formulation change-t-elle le résultat, alors que le modèle et les images sont identiques ?
 
     | Formulation | Accuracy sur les vignettes de réglage |
     |---|---|
-    | mots seuls, en anglais | |
-    | « a photo of a ... » | |
-    | descriptions précises | |
-    | en français | |
-
+    {_lignes}
+    """
+    _attendue = "« safety ... »"
+    if retenu_s2 is None or not retenu_s2["zone de texte conforme"] or zs_s2["retenue"] != _attendue:
+        _sortie = mo.vstack([mo.md(_question + """
     Formulation retenue : ... Accuracy sur les vignettes mises de côté : ... Diffère-t-elle de l'accuracy de
     réglage ? Pour quelles raisons pourrait-elle en différer ?
+    """), mo.callout(mo.md(
+            "Ma réponse s'affiche quand trois conditions sont réunies. La formulation retenue sur le réglage est "
+            "« safety ... ». La zone de texte de base la contient. Le bouton de mesure de base a été cliqué."), kind="warn")])
+    else:
+        _r = retenu_s2["retenue"]
+        _l = zs_s2["lunettes"]
+        _s = _c[_attendue]
+        _acc = [_v["accuracy"][0] for _v in _c.values()]
+        _p = zs_s2["partage"]
+        _lun = (_l["justes"], _l["total"], *intervalle_exact(_l["justes"], _l["total"]))
+        _lun_mots = (_l["justes mots seuls"], _l["total"], *intervalle_exact(_l["justes mots seuls"], _l["total"]))
+        _sortie = mo.md(_question + f"""
+    Formulation retenue : « {" / ".join(_s["phrases"])} ». Accuracy sur les vignettes mises de côté :
+    {pourcent_fr(_r["accuracy"])}. Diffère-t-elle de l'accuracy de réglage ? Pour quelles raisons pourrait-elle en
+    différer ?
+
+    #### 1
+
+    La formulation « safety ... » arrive en tête, avec {pourcent_fr(_s["accuracy"])} sur la moitié de réglage. Son
+    avance sur les meilleures n'est pourtant pas établie. Les cinq formulations tiennent en
+    {nombre_fr(100 * (max(_acc) - min(_acc)), 1)} points. Sur les mêmes vignettes, elle ne dépasse les descriptions
+    précises que de {ecart_fr(_cr["descriptions précises"])} point. Elle ne dépasse « a photo of a ... » que de
+    {ecart_fr(_cr["« a photo of a ... »"])} point, et ces deux intervalles contiennent 0.
+
+    Le seul gain sûr est face aux mots seuls. « a photo of a ... » les dépasse de {ecart_fr(_cm["« a photo of a ... »"])}
+    points. Les descriptions les dépassent de {ecart_fr(_cm["descriptions précises"])} points, et « safety ... » de
+    {ecart_fr(_cm[_attendue])} points. Une phrase un peu plus riche que le mot seul aide donc. Mais
+    {_p["vignettes de réglage"]} vignettes ne suffisent pas à départager les meilleures.
+
+    En mots seuls, le français ne perd pas de façon mesurable. En phrase, il perd. Les mots français font
+    {ecart_fr(_cm["en français"])} point face aux mots anglais, un écart non établi. J'ai aussi mesuré la phrase
+    « une photo de ... », sans m'en servir pour choisir. Elle fait {pourcent_fr(zs_s2["une photo de"]["accuracy"])},
+    soit {ecart_fr(zs_s2["une photo de"]["contre a photo of"])} points face à sa forme anglaise. Le conseil de base
+    vaut donc pour les phrases, pas pour les mots isolés.
+
+    La formulation change le résultat parce que chaque phrase sert de modèle à sa classe. CLIP transforme chaque phrase
+    en un vecteur. Chaque vignette reçoit la classe dont le vecteur est le plus proche du sien. Une phrase claire
+    rapproche ce vecteur des bonnes vignettes. Par exemple, « hard hat » désigne le casque de chantier, alors que
+    « helmet » désigne aussi un casque de moto.
+
+    Les lunettes restent la classe la plus faible, quelle que soit la phrase. Avec « safety ... », j'en reconnais
+    {compte_fr(_lun)} en réglage. {_l["prises pour"][0]} des {_l["total"] - _l["justes"]} erreurs sont des casques.
+    Avec les mots seuls, j'en reconnais seulement {compte_fr(_lun_mots)}. Ce sont de petites vignettes autour d'un
+    visage, où le casque prend plus de place que les lunettes.
+
+    #### 2
+
+    Non, l'accuracy mise de côté ne diffère pas de façon mesurable de celle de réglage. Je retiens « safety ... », qui a
+    la meilleure accuracy de réglage. Elle fait {pourcent_fr(_r["accuracy"])} sur les vignettes mises de côté, contre
+    {nombre_fr(100 * _s["accuracy"][0], 1)} % en réglage. L'écart vaut {ecart_fr(_r["écart avec le réglage"])} points,
+    et son intervalle contient 0. Les lunettes mises de côté restent faibles, avec {compte_fr(_r["lunettes"])}.
+
+    Trois raisons pourraient pourtant séparer les deux chiffres. D'abord, choisir la meilleure de cinq phrases rend le
+    chiffre de réglage un peu optimiste. Ensuite, les deux moitiés sont petites. Leurs intervalles font
+    {nombre_fr(100 * (_s["accuracy"][2] - _s["accuracy"][1]), 1)} points en réglage et
+    {nombre_fr(100 * (_r["accuracy"][2] - _r["accuracy"][1]), 1)} points mis de côté.
+
+    Enfin, les deux moitiés ne sont pas indépendantes. Les vignettes alternent une sur deux, donc une même photo peut
+    nourrir les deux moitiés. C'est le cas de {_p["photos des deux moitiés"]} photos sur {_p["photos"]}.
+    {_p["même photo"]} des {_p["vignettes mises de côté"]} vignettes mises de côté partagent leur photo avec une vignette
+    de réglage. Le chiffre mis de côté mesure donc d'autres objets des mêmes scènes, pas de nouveaux chantiers.
+
+    J'ai aussi vu les chiffres mis de côté des cinq phrases avant de choisir, en cherchant les pièges du TD. Ma règle de
+    choix n'utilise que le réglage, mais ce chiffre est un peu moins neuf qu'il ne devrait.
     """)
+    _sortie
     return
 
 
@@ -443,6 +763,125 @@ def _(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_s2 = mo.ui.run_button(label="Lancer ma comparaison sur les mêmes vignettes (environ 15 secondes)")
+    bouton_s2
+    return (bouton_s2,)
+
+
+@app.cell(hide_code=True)
+def _(bouton_s2, emb_vignettes, intervalle_photos, mo, np, tp, vignettes, y_vignettes, zs_s2):
+    # Je compare la sonde, le SVM et le zéro-shot sur les mêmes vignettes mises de côté
+    _ks = [1, 2, 5, 10, 20]
+    _reglage = zs_s2["réglage"]
+    _cote = np.flatnonzero(~_reglage)
+    _cache = tp.charger_cache("tp4_fewshot_s2")
+    if _cache is None:
+        mo.stop(not tp.lance(bouton_s2), mo.md("Cliquez sur mon bouton pour lancer la comparaison."))
+        from sklearn.linear_model import LogisticRegression as _Logistique
+        from sklearn.svm import SVC as _SVC
+
+        _pixels = np.stack([tp.descripteur_pixels(_v) for _v in vignettes])
+        _sonde = lambda: _Logistique(max_iter=2000, C=10)
+        _svm = lambda: _SVC(C=10)
+
+        def _base(k):
+            _a, _b, _parts = [], [], []  # les cinq tirages de base
+            for _graine in range(5):
+                _rng = np.random.default_rng(_graine)
+                _tr = np.concatenate([_rng.choice(np.flatnonzero(y_vignettes == _c), k, replace=False) for _c in range(5)])
+                _te = np.setdiff1d(np.arange(len(y_vignettes)), _tr)
+                _a.append((_sonde().fit(emb_vignettes[_tr], y_vignettes[_tr]).predict(emb_vignettes[_te]) == y_vignettes[_te]).mean())
+                _b.append((_svm().fit(_pixels[_tr], y_vignettes[_tr]).predict(_pixels[_te]) == y_vignettes[_te]).mean())
+                _parts.append((~_reglage[_tr]).mean())
+            return np.mean(_a), np.mean(_b), np.mean(_parts)
+
+        def _equitable(k, descripteurs, modele):
+            _justes = np.zeros(len(_cote))  # 200 tirages, moitié de réglage
+            for _s in range(200):
+                _rng = np.random.default_rng(_s)
+                _tr = np.concatenate([_rng.choice(np.flatnonzero((y_vignettes == _c) & _reglage), k, replace=False)
+                                      for _c in range(5)])
+                _justes += modele().fit(descripteurs[_tr], y_vignettes[_tr]).predict(descripteurs[_cote]) == y_vignettes[_cote]
+            return _justes / 200
+
+        _bases = np.array([_base(_k) for _k in _ks])
+        _cache = {
+            "base": _bases,
+            "sonde": np.stack([_equitable(_k, emb_vignettes, _sonde) for _k in _ks]),
+            "svm": np.stack([_equitable(_k, _pixels, _svm) for _k in _ks]),
+            "svm_vignette": np.stack([_equitable(_k, _pixels[:, :768], _svm) for _k in (1, 5, 20)]),
+        }
+        tp.sauver_cache("tp4_fewshot_s2", **_cache)
+
+    _photo = zs_s2["sources"]["photo"][_cote]
+    _zs = {"retenue": zs_s2["justes"][zs_s2["retenue"]][_cote].astype(float),
+           "mots seuls": zs_s2["justes"]["mots seuls, en anglais"][_cote].astype(float)}
+
+    def _triplet(statistique):
+        return (float(statistique(np.arange(len(_cote)))), *intervalle_photos(statistique, _photo))
+
+    _sondes, _svms = _cache["sonde"], _cache["svm"]
+    _ecarts = {_n: [_triplet(lambda i, s=_s, z=_z: s[i].mean() - z[i].mean()) for _s in _sondes] for _n, _z in _zs.items()}
+    fewshot_s2 = {
+        "k": _ks,
+        "n": len(_cote),
+        "retenue": zs_s2["retenue"],
+        "sonde": [_triplet(lambda i, s=_s: s[i].mean()) for _s in _sondes],
+        "svm": [_triplet(lambda i, s=_s: s[i].mean()) for _s in _svms],
+        "sonde - zéro-shot": _ecarts,
+        "premier k": {_n: next((_k for _k, _t in zip(_ks, _e) if _t[1] > 0), None) for _n, _e in _ecarts.items()},
+        "sonde - svm": [_triplet(lambda i, s=_s, v=_v: s[i].mean() - v[i].mean()) for _s, _v in zip(_sondes, _svms)],
+        "rapport d'erreurs": [_triplet(lambda i, s=_s, v=_v: (1 - v[i].mean()) / (1 - s[i].mean()))
+                              for _s, _v in zip(_sondes, _svms)],
+        "svm vignette": dict(zip((1, 5, 20), [float(_v.mean()) for _v in _cache["svm_vignette"]])),
+        "svm vignette - svm": dict(zip((1, 5, 20), [_triplet(lambda i, v=_v, w=_svms[_ks.index(_k)]: v[i].mean() - w[i].mean())
+                                                   for _v, _k in zip(_cache["svm_vignette"], (1, 5, 20))])),
+        "base": {"sonde": _cache["base"][:, 0], "svm": _cache["base"][:, 1],
+                 "part mise de côté": float(_cache["base"][:, 2].mean())},
+    }
+    return (fewshot_s2,)
+
+
+@app.cell(hide_code=True)
+def _(fewshot_s2, mo, np, plt):
+    # Je trace les écarts appariés de la sonde selon le nombre d'exemples
+    _ks = fewshot_s2["k"]
+    _fig, _axes = plt.subplots(1, 2, figsize=(10, 3.4))
+    for _nom, _couleur, _libelle in (("retenue", "tab:green", f"face à ma formulation retenue, {fewshot_s2['retenue']}"),
+                                     ("mots seuls", "tab:gray", "face aux mots seuls de base")):
+        _t = 100 * np.array(fewshot_s2["sonde - zéro-shot"][_nom])
+        _axes[0].errorbar(_ks, _t[:, 0], yerr=[_t[:, 0] - _t[:, 1], _t[:, 2] - _t[:, 0]], marker="o", capsize=3,
+                          color=_couleur, label=_libelle)
+    _t = 100 * np.array(fewshot_s2["sonde - svm"])
+    _axes[1].errorbar(_ks, _t[:, 0], yerr=[_t[:, 0] - _t[:, 1], _t[:, 2] - _t[:, 0]], marker="o", capsize=3,
+                      color="tab:blue")
+    _axes[0].axhline(0, color="black", lw=0.8)
+    _axes[0].set_title("Sonde linéaire moins zéro-shot", fontsize=9)
+    _axes[1].set_title("Sonde linéaire moins SVM classique", fontsize=9)
+    _axes[0].legend(fontsize=7)
+    for _a in _axes:
+        _a.set_xscale("log")
+        _a.set_xticks(_ks, [str(_k) for _k in _ks])
+        _a.set_xlabel("exemples annotés par classe")
+        _a.set_ylabel("écart d'accuracy (points)")
+    _fig.suptitle(f"Écart de la sonde sur les {fewshot_s2['n']} mêmes vignettes mises de côté, moyenne de 200 tirages", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        "J'ai tiré les exemples dans la moitié de réglage seulement. Les trois méthodes sont mesurées sur les mêmes "
+        "vignettes mises de côté. Chaque barre montre l'intervalle à 95 %.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Questions**
 
     1. La sonde linéaire dépasse-t-elle le zéro-shot ? Si oui, à partir de combien d'exemples par classe ?
@@ -453,15 +892,70 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(compte_fr, ecart_fr, fewshot_s2, mo, nombre_fr, pourcent_fr, retenu_s2, zs_s2):
+    # J'insère dans mes réponses les chiffres de ma comparaison sur les mêmes vignettes
+    _f = fewshot_s2
+    _ks = _f["k"]
+    _i = {_k: _ks.index(_k) for _k in _ks}
+    _dr = _f["sonde - zéro-shot"]["retenue"]
+    if _f["premier k"]["retenue"] is None or retenu_s2 is None or _f["retenue"] != "« safety ... »":
+        _sortie = mo.vstack([mo.md("""
     **Votre réponse :**
 
     1. ...
     2. ...
     3. ...
+    """), mo.callout(mo.md(
+            "Ma réponse s'affiche quand trois conditions sont réunies. La formulation retenue est « safety ... ». Un des "
+            "nombres d'exemples testés sépare la sonde du zéro-shot. Le bouton de mesure de base a été cliqué."), kind="warn")])
+    else:
+        _k1, _km = _f["premier k"]["retenue"], _f["premier k"]["mots seuls"]
+        _nuls = [_k for _k, _t in zip(_ks, _dr) if _t[1] <= 0 <= _t[2]]
+        _re = _f["rapport d'erreurs"]
+        _fois = lambda _k: (f"{nombre_fr(_re[_i[_k]][0], 1)} fois plus d'erreurs ({nombre_fr(_re[_i[_k]][1], 1)} à "
+                            f"{nombre_fr(_re[_i[_k]][2], 1)})")
+        _vig = _f["svm vignette - svm"]
+        _ecart_max = max(max(abs(_x) for _x in _t) for _t in _vig.values())
+        _sortie = mo.md(f"""
+    **Votre réponse :**
+
+    1. Oui. La sonde linéaire dépasse le zéro-shot à partir de {_k1} exemples par classe face à ma phrase retenue. Face
+       aux mots seuls de base, elle le dépasse dès {_km} exemples. Je compare les deux sur les mêmes {_f["n"]}
+       vignettes mises de côté. Les exemples sont tirés 200 fois dans la moitié de réglage (panneau de gauche du dernier
+       graphique de cette étape).
+
+       Face à « safety ... », la sonde fait moins bien avec 1 exemple, de {ecart_fr(_dr[_i[1]])} points. L'écart n'est
+       pas établi avec {" et ".join(str(_k) for _k in _nuls)} exemples. La sonde passe devant avec {_k1} exemples, de
+       {ecart_fr(_dr[_i[_k1]])} points, puis avec 20, de {ecart_fr(_dr[_i[20]])}. Il suffit donc de {_k1} images
+       annotées par classe pour battre ma meilleure phrase.
+
+       Le graphique de base laisse croire que la sonde passe devant plus tôt. C'est un effet de sa mesure. Il fait la
+       moyenne de cinq tirages seulement, sans barre d'erreur. Il teste la sonde sur les deux moitiés, mais le
+       zéro-shot sur une seule. Ses tirages prennent aussi {nombre_fr(100 * _f["base"]["part mise de côté"], 0)} % de
+       leurs exemples dans la moitié mise de côté. À 2 exemples, il donne {nombre_fr(100 * _f["base"]["sonde"][_i[2]], 1)} %,
+       contre {pourcent_fr(_f["sonde"][_i[2]])} avec mes 200 tirages.
+
+    2. L'écart se réduit en points, mais il grandit en nombre d'erreurs. La sonde dépasse le SVM de
+       {ecart_fr(_f["sonde - svm"][_i[1]])} points avec 1 exemple. Avec 20 exemples, elle le dépasse de
+       {ecart_fr(_f["sonde - svm"][_i[20]])} points (panneau de droite du dernier graphique). Mais le SVM fait {_fois(1)} que la sonde avec 1 exemple. Avec 20
+       exemples, il fait {_fois(20)}. L'écart en points se réduit surtout parce que la sonde approche de 100 %, avec
+       {pourcent_fr(_f["sonde"][_i[20]])} à 20 exemples.
+
+       Le SVM de base apprend en fait d'une image réduite à 16 x 16 pixels. Sans ses histogrammes de couleur, il change
+       de moins de {nombre_fr(100 * _ecart_max, 1)} point, intervalles compris. La méthode classique compare donc des
+       pixels, pas des couleurs.
+
+    3. Le zéro-shot est la seule option quand aucune image annotée n'existe avant la mise en service. Par exemple, une
+       nouvelle règle de sécurité impose demain un équipement. Ou la liste des catégories change souvent. Ou un
+       responsable cherche en mots dans des images que personne n'a annotées. Sans exemple, seule une phrase peut
+       décrire la classe.
+
+       Sa limite est la classe la plus fine. En zéro-shot, je ne reconnais que
+       {compte_fr(retenu_s2["retenue"]["lunettes"])} des lunettes mises de côté. Dès que je peux annoter {_k1} exemples
+       par classe, la sonde fait mieux, et ces quelques images valent l'effort.
     """)
+    _sortie
     return
 
 
