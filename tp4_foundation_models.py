@@ -1925,14 +1925,271 @@ def _(
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(np, torch, tp):
+    def generer_images(unet, classe, g, graines, graines_z=None, sans_z=False):
+        """Je génère une image par graine avec la boucle guidée de base, par lots de 12 images. L'image i tire son bruit
+        de départ, puis son z à chaque étape, d'un générateur créé avec sa graine, ou tire son z d'un générateur à part
+        quand graines_z est donné, et z est nul quand sans_z est vrai. Je renvoie les images brutes, avant écrêtage."""
+        b, a, cumules = tp.planning_diffusion()
+        graines = list(graines)
+        graines_z = None if graines_z is None else list(graines_z)
+        sorties = []
+        for debut in range(0, len(graines), 12):
+            lot = graines[debut:debut + 12]
+            n = len(lot)
+            gen_x = [torch.Generator().manual_seed(int(s)) for s in lot]
+            x = torch.stack([torch.randn(1, 32, 32, generator=gen) for gen in gen_x])
+            gen_z = gen_x if graines_z is None else [torch.Generator().manual_seed(int(s)) for s in graines_z[debut:debut + 12]]
+            avec, sans = torch.full((n,), classe), torch.full((n,), 10)
+            with torch.no_grad():
+                for t in range(len(b) - 1, -1, -1):
+                    tt = torch.full((n,), t)
+                    eps_sans = unet(x, tt, sans)
+                    eps = eps_sans + g * (unet(x, tt, avec) - eps_sans)
+                    z = torch.zeros_like(x) if sans_z else torch.stack([torch.randn(1, 32, 32, generator=gen) for gen in gen_z])
+                    x = etape_debruitage(x, t, eps, b, a, cumules, z)
+            sorties.append(x[:, 0].numpy())
+        return np.concatenate(sorties)
+    return (generer_images,)
+
+
+@app.cell(hide_code=True)
+def _(np, torch, tp):
+    def classe_par_diffusion(unet, images):
+        """Je bruite chaque image écrêtée aux étapes 30, 60, 90, 120 et 150, avec trois bruits fixes par étape partagés
+        par toutes les images, et je renvoie pour chaque image la classe dont la prédiction du bruit fait la plus petite
+        erreur quadratique au total. Je travaille par lots de 12 images."""
+        _, _, cumules = tp.planning_diffusion()
+        bruits = {(t, d): torch.randn(1, 32, 32, generator=torch.Generator().manual_seed(7000 + 10 * t + d))
+                  for t in (30, 60, 90, 120, 150) for d in range(3)}
+        classes = []
+        for debut in range(0, len(images), 12):
+            x0 = torch.from_numpy(np.ascontiguousarray(images[debut:debut + 12], dtype=np.float32))[:, None]
+            n = len(x0)
+            erreurs = torch.zeros(n, 10)
+            with torch.no_grad():
+                for (t, _d), bruit in bruits.items():
+                    bruit = bruit.expand(n, 1, 32, 32)
+                    tt = torch.full((n,), t)
+                    xt = bruiter(x0, tt, cumules, bruit)
+                    for c in range(10):
+                        erreurs[:, c] += ((unet(xt, tt, torch.full((n,), c)) - bruit) ** 2).mean((1, 2, 3))
+            classes.append(erreurs.argmin(1).numpy())
+        return np.concatenate(classes)
+    return (classe_par_diffusion,)
+
+
+@app.cell(hide_code=True)
+def _(Image, clip_modele, clip_pretraitement, clip_tokeniseur, np, similarite_cosinus, tp):
+    def classe_par_clip(images):
+        """Je passe chaque image écrêtée en niveaux de gris de 0 à 255, je l'encode avec CLIP et je renvoie la classe
+        dont la phrase « a photo of a » suivie de son nom anglais est la plus proche."""
+        noms = ["t-shirt", "trousers", "pullover", "dress", "coat", "sandal", "shirt", "sneaker", "bag", "ankle boot"]
+        textes = tp.encoder_textes(clip_modele, clip_tokeniseur, ["a photo of a " + nom for nom in noms])
+        gris = [Image.fromarray(((x + 1) * 127.5).round().astype(np.uint8), "L").convert("RGB") for x in images]
+        return similarite_cosinus(tp.encoder_images(clip_modele, clip_pretraitement, gris), textes).argmax(axis=1)
+    return (classe_par_clip,)
+
+
+@app.cell(hide_code=True)
+def _(intervalle_photos, np):
+    def diversite(images, reference=None):
+        """Je renvoie la distance RMS moyenne entre deux images différentes du lot, avec son intervalle sur 2 000
+        tirages des images où je ne garde que les paires de deux images d'origine différentes. Avec reference, un lot
+        généré avec les mêmes graines, je renvoie l'écart apparié de diversité entre les deux lots."""
+        def matrice(x):
+            f = x.reshape(len(x), -1).astype(np.float64)
+            carres = (f ** 2).sum(1)
+            return np.sqrt(np.maximum(carres[:, None] + carres[None] - 2 * f @ f.T, 0) / f.shape[1])
+
+        def moyenne(d, idx):
+            p, q = np.triu_indices(len(idx), 1)
+            garde = idx[p] != idx[q]
+            return float(d[idx[p][garde], idx[q][garde]].mean())
+
+        d = matrice(images)
+        if reference is None:
+            statistique = lambda idx: moyenne(d, idx)
+        else:
+            dr = matrice(reference)
+            statistique = lambda idx: moyenne(d, idx) - moyenne(dr, idx)
+        return (statistique(np.arange(len(images))), *intervalle_photos(statistique, np.arange(len(images))))
+    return (diversite,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_s5 = mo.ui.run_button(label="Lancer ma génération à graines fixes (environ 100 secondes)")
+    bouton_s5
+    return (bouton_s5,)
+
+
+@app.cell(hide_code=True)
+def _(
+    bouton_s5,
+    classe_par_clip,
+    classe_par_diffusion,
+    diversite,
+    generer_images,
+    intervalle_photos,
+    mo,
+    np,
+    ok_todo6,
+    tp,
+):
+    # Je génère les mêmes graines pour trois classes et quatre forces de guidage
+    tp.bloquer_si(not ok_todo6, mo, "Terminez le TODO 6 d'abord.")
+    _classes, _forces = ["basket", "pull", "sac"], [0, 1, 2, 5]
+    _cache = tp.charger_cache("tp4_guidage_s5")
+    if _cache is None:
+        mo.stop(not tp.lance(bouton_s5), mo.md("Cliquez sur mon bouton pour lancer la génération."))
+        _unet = tp.charger_unet_fourni()
+        _brut = np.stack([np.stack([generer_images(_unet, tp.FASHION_CLASSES.index(_c), _g, range(1000, 1024))
+                                    for _g in _forces]) for _c in _classes])
+        _img = np.clip(_brut, -1, 1)
+        _k = tp.FASHION_CLASSES.index("basket")
+        _cache = {
+            "brut": _brut,
+            "diffusion": np.stack([np.stack([classe_par_diffusion(_unet, _img[_i, _j]) for _j in range(len(_forces))])
+                                   for _i in range(len(_classes))]),
+            "clip": classe_par_clip(_img.reshape(-1, 32, 32)).reshape(len(_classes), len(_forces), -1),
+            "source": np.stack([
+                _img[0, _forces.index(2), :12],
+                np.clip(generer_images(_unet, _k, 2, [1000] * 12, graines_z=range(2000, 2012)), -1, 1),
+                np.clip(generer_images(_unet, _k, 2, range(1000, 1012), sans_z=True), -1, 1),
+            ]),
+        }
+        tp.sauver_cache("tp4_guidage_s5", **_cache)
+
+    _brut = _cache["brut"]
+    _img = np.clip(_brut, -1, 1)
+    _vraies = np.array([tp.FASHION_CLASSES.index(_c) for _c in _classes])
+    _graines = np.arange(_brut.shape[2])
+    _proxys = {}
+    for _nom in ("diffusion", "clip"):
+        _proxys[_nom] = {}
+        for _j, _g in enumerate(_forces):
+            _juste = (_cache[_nom][:, _j] == _vraies[:, None]).astype(float)
+            _proxys[_nom][_g] = {"par classe": dict(zip(_classes, _juste.mean(1))),
+                                 "ensemble": (float(_juste.mean()), *intervalle_photos(lambda i, j=_juste: j[:, i].mean(), _graines))}
+    _jc = (_cache["clip"] == _vraies[:, None, None]).astype(float)
+    _ecart_clip = {"ensemble": (float(_jc[:, 3].mean() - _jc[:, 1].mean()),
+                                *intervalle_photos(lambda i: _jc[:, 3][:, i].mean() - _jc[:, 1][:, i].mean(), _graines)),
+                   "pull": (float(_jc[1, 3].mean() - _jc[1, 1].mean()),
+                            *intervalle_photos(lambda i: _jc[1, 3][i].mean() - _jc[1, 1][i].mean(), _graines))}
+    _diversites = {_c: {_g: diversite(_img[_i, _j]) for _j, _g in enumerate(_forces)} for _i, _c in enumerate(_classes)}
+    _changements = {_c: {"1 à 2": diversite(_img[_i, 2], reference=_img[_i, 1]),
+                         "2 à 5": diversite(_img[_i, 3], reference=_img[_i, 2])} for _i, _c in enumerate(_classes)}
+    guidage_s5 = {
+        "classes": _classes,
+        "forces": _forces,
+        "g0 identiques": bool(all(np.array_equal(_brut[0, 0], _brut[_i, 0]) for _i in range(len(_classes)))),
+        "diffusion": _proxys["diffusion"],
+        "clip": _proxys["clip"],
+        "clip de g = 1 à 5": _ecart_clip,
+        "diffusion g5 compte": (int((_cache["diffusion"][:, 3] == _vraies[:, None]).sum()), int(_cache["diffusion"][:, 3].size)),
+        "diversité": _diversites,
+        "changement de diversité": _changements,
+        "au-delà du blanc": {_g: float((_brut[:, _j] > 1).mean()) for _j, _g in enumerate(_forces)},
+        "au-delà du noir": {_g: float((_brut[:, _j] < -1).mean()) for _j, _g in enumerate(_forces)},
+        "blanc pull g5": float((_brut[_classes.index("pull"), _forces.index(5)] > 1).mean()),
+        "source": {_n: diversite(_cache["source"][_i]) for _i, _n in enumerate(("propres bruits", "même départ", "z nul"))},
+        "images": _img[:, :, :6],
+        "graines": len(_graines),
+    }
+    return (guidage_s5,)
+
+
+@app.cell(hide_code=True)
+def _(guidage_s5, mo, plt):
+    # Je montre six images de chaque classe à chaque force
+    _classes, _forces = guidage_s5["classes"], guidage_s5["forces"]
+    _n = guidage_s5["images"].shape[2]
+    _fig, _axes = plt.subplots(len(_classes), len(_forces) * _n, figsize=(14, 2.3))
+    for _i, _c in enumerate(_classes):
+        for _j, _g in enumerate(_forces):
+            for _k in range(_n):
+                _a = _axes[_i, _j * _n + _k]
+                _a.imshow(guidage_s5["images"][_i, _j, _k], cmap="gray", vmin=-1, vmax=1)
+                _a.set_xticks([])
+                _a.set_yticks([])
+                if _i == 0 and _k == 0:
+                    _a.set_title(f"g = {_g}", fontsize=8, loc="left")
+            _axes[_i, 0].set_ylabel(_c, fontsize=8)
+    _fig.suptitle("Six images de chaque classe à chaque force de guidage, mêmes graines partout", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        "Dans chaque bloc, une colonne garde la même graine pour toutes les classes et toutes les valeurs de g. Seuls la "
+        "classe et g changent d'une case à l'autre.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(compte_fr, ecart_fr, guidage_s5, intervalle_exact, intervalle_fr, mo, nombre_fr, pourcent_fr):
+    # J'insère dans ma réponse les chiffres de ma génération à graines fixes
+    _g = guidage_s5
+    _d = _g["diffusion"]
+    _ch, _src = _g["changement de diversité"], _g["source"]
+    _p = lambda _x: nombre_fr(100 * _x, 1)
+    _k5, _n5 = _g["diffusion g5 compte"]
+    _e = _g["clip de g = 1 à 5"]
+    _question = """
     **Votre réponse :** comparez $g = 0$, $g = 2$ et $g = 5$ pour la même classe. Que gagne-t-on et que
     perd-on quand $g$ augmente ? Les 12 images sont-elles identiques ? D'où vient leur diversité ?
+    """
+    if not _g["g0 identiques"]:
+        _sortie = mo.vstack([mo.md(_question + "\n    ...\n"), mo.callout(mo.md(
+            "Ma réponse suppose que les trois classes donnent les mêmes images à g = 0, ce qui n'est pas le cas ici."),
+            kind="warn")])
+    else:
+        _sortie = mo.md(_question + f"""
+    Quand g augmente, l'image ressemble plus à la classe demandée, mais ses pixels saturent. J'ai comparé toutes les
+    valeurs de g avec les mêmes {_g["graines"]} graines, qui fixent le bruit de départ et les z de chaque étape. Je l'ai
+    fait pour la basket, le pull et le sac (dernier graphique de cette étape).
 
-    ...
+    À g = 0, la classe ne compte pas. Les trois classes donnent exactement les mêmes images, car g = 0 garde seulement
+    la prédiction sans condition. À g = 1, j'obtiens le modèle conditionnel simple, que la question ne cite pas.
+
+    Pour savoir si l'image montre la bonne classe, j'utilise le modèle de diffusion lui-même comme classifieur. Il
+    retrouve la classe demandée dans {pourcent_fr(_d[1]["ensemble"])} des images à g = 1. Il la retrouve dans
+    {pourcent_fr(_d[2]["ensemble"])} des images à g = 2, et dans {compte_fr((_k5, _n5, *intervalle_exact(_k5, _n5)))} à
+    g = 5. L'essentiel du gain est donc déjà là à g = 1.
+
+    Ce que g fait perdre se voit dans les pixels. Avant l'affichage, {_p(_g["au-delà du blanc"][1])} % des pixels
+    dépassent le blanc à g = 1. Ils sont {_p(_g["au-delà du blanc"][5])} % à g = 5, et {_p(_g["blanc pull g5"])} % pour
+    le pull. CLIP, utilisé comme second juge, ne montre pas de baisse sûre de g = 1 à g = 5. Son écart vaut
+    {ecart_fr(_e["ensemble"])} points, et {ecart_fr(_e["pull"])} pour le pull. Aucun de ces deux juges n'est parfait.
+    Le premier juge ses propres images, et le second dépend de la phrase choisie, donc je ne lis que leurs tendances.
+
+    La perte de diversité dépend de la classe. Je mesure la diversité par la distance moyenne entre deux images. De
+    g = 2 à g = 5, elle baisse pour la basket, de {ecart_fr(_ch["basket"]["2 à 5"], 3, 1)}. Pour le pull, elle varie de
+    {ecart_fr(_ch["pull"]["2 à 5"], 3, 1)}, un intervalle qui touche 0. Pour le sac, elle monte, de
+    {ecart_fr(_ch["sac"]["2 à 5"], 3, 1)}. Une force plus grande ne rend donc pas toutes les classes plus uniformes.
+
+    Les 12 images ne sont pas identiques, et leur diversité vient surtout du bruit frais z. Je l'ai vérifié sur la
+    basket à g = 2. Avec chacune son bruit de départ et ses z, douze images ont une diversité de
+    {intervalle_fr(_src["propres bruits"], 3)}. Avec un même bruit de départ et douze suites de z, elles gardent
+    {intervalle_fr(_src["même départ"], 3)}. Avec douze bruits de départ mais sans z, elles tombent à
+    {intervalle_fr(_src["z nul"], 3)}.
     """)
+    _sortie
     return
 
 
@@ -1962,20 +2219,93 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(np, torch):
+    def mediane_ms(fonction, repetitions=200):
+        """Sur un seul thread du CPU, j'appelle la fonction une fois pour la chauffer, puis je renvoie la médiane en
+        millisecondes de repetitions appels, et je remets le nombre de threads d'origine."""
+        import time
+
+        from threadpoolctl import threadpool_limits
+
+        threads = torch.get_num_threads()
+        limite = threadpool_limits(1)  # NumPy et scikit-learn aussi
+        torch.set_num_threads(1)
+        try:
+            fonction()
+            durees = []
+            for _ in range(repetitions):
+                debut = time.perf_counter()
+                fonction()
+                durees.append(time.perf_counter() - debut)
+            return 1000 * float(np.median(durees))
+        finally:
+            limite.restore_original_limits()
+            torch.set_num_threads(threads)
+    return (mediane_ms,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(Image, clip_modele, clip_pretraitement, clip_tokeniseur, corpus, emb_corpus, mediane_ms, rechercher, tp):
+    # Je mesure le coût d'une requête sur un seul thread du CPU
+    _phrase = ["a person wearing a safety helmet"]
+    _image = Image.open(corpus[0]).convert("RGB")
+    _poids = tp.MODELES / "clip_vitb32_laion400m.pt"  # absent en mode test
+    _q = tp.encoder_textes(clip_modele, clip_tokeniseur, _phrase)[0]
+    couts_s6 = {
+        "texte": mediane_ms(lambda: tp.encoder_textes(clip_modele, clip_tokeniseur, _phrase), 20),
+        "image": mediane_ms(lambda: tp.encoder_images(clip_modele, clip_pretraitement, [_image]), 20),
+        "recherche": mediane_ms(lambda: rechercher(_q, emb_corpus, 10), 200),
+        "poids Mo": _poids.stat().st_size / 1e6 if _poids.exists() else None,
+        "images du corpus": len(corpus),
+    }
+    return (couts_s6,)
+
+
+@app.cell(hide_code=True)
+def _(compte_fr, couts_s6, ecart_fr, images_s3, intervalle_fr, mo, nombre_fr, requetes_s3):
+    # J'insère dans la fiche les chiffres de la recherche et de ses coûts
+    _v, _t, _q = images_s3["validation"], images_s3["test"], requetes_s3["requêtes"]
+    _e = requetes_s3["ensemble"]
+    _sans = _q["no_helmet"]
+    _gagnantes = [_k for _k, _r in _q.items() if _r["ap"][2] < 0.05 and _r["ap"][0] > _r["ap"][1]]
+    _hors3 = [100 * requetes_s3["recadrage"]["hors"][_n] for _n in ("helmet", "goggles", "vest")]
+    _p10 = compte_fr((round(50 * _e[0]), 50, _e[1], _e[2]))
+    _sans50 = compte_fr((round(50 * _sans["p50"][0]), 50, _sans["p50"][1], _sans["p50"][2]))
+    _gilet = _q["vest"]["ap plans larges"]
+    if images_s3["choix"] != "CLIP" or couts_s6["poids Mo"] is None:
+        _sortie = mo.callout(mo.md("Ma fiche s'affiche quand la recherche par l'image retient CLIP sur la validation, et "
+                                   "quand le fichier des poids de CLIP est présent."), kind="warn")
+    else:
+        _sortie = mo.md(f"""
     | Rubrique | Votre réponse |
     |---|---|
     | Problème métier | Retrouver dans une banque d'images de chantier les situations décrites par un responsable sécurité |
-    | Baseline classique et son score | ... |
-    | Modèle retenu et pourquoi | ... |
-    | Métrique principale et score obtenu | ... |
-    | Coût (annotation, entraînement, inférence, matériel) | ... |
-    | Principaux cas d'échec | ... |
-    | Le foundation model est-il justifié ici ? | ... |
-    | Déployable en l'état ? Sinon, que manque-t-il ? | ... |
+    | Baseline classique et son score | Les histogrammes de couleur. En recherche par l'image sur la validation, ils obtiennent {intervalle_fr(_v["couleur"], 3)}, contre {nombre_fr(_v["hasard"], 3)} au hasard. Ils ne font pas mieux qu'une image du même type de plan. L'écart avec une telle image vaut {ecart_fr(_v["couleur - famille"], 3, 1)}. Pour le texte, aucune méthode classique ne marche sans annotations. La référence est donc le hasard, {nombre_fr(100 * requetes_s3["hasard moyen"], 0)} % en moyenne |
+    | Modèle retenu et pourquoi | CLIP ViT-B/32. Sur la validation, il dépasse la couleur de {ecart_fr(_v["clip - couleur"], 3, 1)}. Il ne demande ni annotation ni entraînement |
+    | Métrique principale et score obtenu | La précision à 10 de la recherche texte vaut {_p10} sur les cinq requêtes. Cet intervalle contient le hasard moyen, donc dix résultats ne montrent pas de gain. Sur le classement complet, CLIP bat le hasard pour {len(_gagnantes)} requêtes sur 5. En recherche par l'image sur le test, mesuré après le choix, CLIP obtient {intervalle_fr(_t["clip"], 3)} contre {intervalle_fr(_t["couleur"], 3)} pour la couleur |
+    | Coût (annotation, entraînement, inférence, matériel) | Aucune image annotée, aucun entraînement. Sur un seul thread du processeur de mon Mac, sans autre calcul en cours, une requête texte prend {nombre_fr(couts_s6["texte"], 0)} ms et une image {nombre_fr(couts_s6["image"], 0)} ms. Chercher parmi {couts_s6["images du corpus"]} images prend {nombre_fr(couts_s6["recherche"], 2)} ms. Les poids pèsent {nombre_fr(couts_s6["poids Mo"], 0)} Mo, et le corpus n'est encodé qu'une fois |
+    | Principaux cas d'échec | Les négations. « {_sans["texte"]} » ne donne que {_sans50} de bons résultats parmi 50, contre {nombre_fr(100 * _sans["hasard"], 0)} % au hasard. Les petits objets des plans larges. Pour les gilets, CLIP n'y fait pas mieux que le hasard ({nombre_fr(_gilet[0], 3)} contre {nombre_fr(_gilet[1], 3)}, p = {nombre_fr(_gilet[2], 3)}). Les objets loin du centre de l'image, que CLIP ne regarde pas. C'est le cas de {nombre_fr(min(_hors3), 0)} à {nombre_fr(max(_hors3), 0)} % des casques, lunettes et gilets. Les requêtes en français, que je n'ai pas mesurées ici |
+    | Le foundation model est-il justifié ici ? | Oui. Il répond à des requêtes que personne n'a annotées, sans entraînement et pour un coût faible. La méthode classique, elle, ne retrouve pas le contenu |
+    | Déployable en l'état ? Sinon, que manque-t-il ? | Pas encore. Il manque une mesure sur les images du client, avec des annotations complètes. Il faut aussi traiter les négations, par exemple avec un détecteur d'équipement absent. Les requêtes doivent être en anglais ou traduites. Enfin, il faut vérifier les conditions d'utilisation des poids de CLIP |
     """)
+    _sortie
     return
 
 
@@ -1987,18 +2317,227 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def valeurs_page(chemin, motifs):
+        """Je lis la session enregistrée dans une page exportée, j'en retire le balisage et je renvoie les groupes de chaque
+        motif nommé trouvé exactement une fois, puis la liste des motifs qui ne le sont pas."""
+        import html
+        import json
+        import re
+        from pathlib import Path
+
+        try:
+            page = Path(chemin).read_text(encoding="utf-8")
+            session = json.JSONDecoder().raw_decode(page, page.index('"session": {') + len('"session": '))[0]
+        except (OSError, ValueError, KeyError):
+            return {}, list(motifs)
+        morceaux = [" ".join(map(str, o["data"].values())) if isinstance(o.get("data"), dict) else str(o.get("data"))
+                    for cellule in session["cells"] for o in cellule["outputs"]]
+        texte = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", " ".join(morceaux))))
+        trouves = {nom: re.findall(motif, texte) for nom, motif in motifs.items()}
+        return {nom: t[0] for nom, t in trouves.items() if len(t) == 1}, [nom for nom, t in trouves.items() if len(t) != 1]
+    return (valeurs_page,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_s7 = mo.ui.run_button(label="Lancer ma comparaison de YOLO et CLIP sur les mêmes vignettes (environ 15 secondes)")
+    bouton_s7
+    return (bouton_s7,)
+
+
+@app.cell(hide_code=True)
+def _(
+    bouton_s7,
+    classer_zero_shot,
+    dossier_ppe,
+    intervalle_exact,
+    intervalle_photos,
+    mo,
+    np,
+    torch,
+    tp,
+    vignettes,
+    y_vignettes,
+    zs_s2,
+):
+    # Je compare YOLO et CLIP sur les mêmes vignettes
+    def _iou(a, boites):
+        if len(boites) == 0:
+            return np.zeros(0)
+        _x1, _y1 = np.maximum(a[0], boites[:, 0]), np.maximum(a[1], boites[:, 1])
+        _x2, _y2 = np.minimum(a[2], boites[:, 2]), np.minimum(a[3], boites[:, 3])
+        _inter = np.clip(_x2 - _x1, 0, None) * np.clip(_y2 - _y1, 0, None)
+        return _inter / ((a[2] - a[0]) * (a[3] - a[1]) + (boites[:, 2] - boites[:, 0]) * (boites[:, 3] - boites[:, 1]) - _inter)
+
+    _phrases = zs_s2["candidates"][zs_s2["retenue"]]["phrases"]
+    _cache = tp.charger_cache("tp4_comparaison_s7")
+    if _cache is None:
+        mo.stop(not tp.lance(bouton_s7), mo.md("Cliquez sur mon bouton pour lancer la comparaison."))
+        import time as _time
+
+        _debut = _time.perf_counter()  # premier résultat de CLIP
+        _m, _pre, _tok = tp.charger_clip()
+        _e = tp.encoder_images(_m, _pre, vignettes)
+        _clip_premier = classer_zero_shot(_e, tp.encoder_textes(_m, _tok, _phrases)).argmax(axis=1) == y_vignettes
+        _duree = _time.perf_counter() - _debut
+        _threads_clip = torch.get_num_threads()
+        _threads = torch.get_num_threads()
+        try:
+            _yolo = tp.charger_yolo("tp2_yolov8n_ppe_20ep.pt")
+            _photos = tp.lister_images(dossier_ppe, "test") + tp.lister_images(dossier_ppe, "val")
+            _preds = dict(zip(map(str, _photos), tp.predictions_yolo(_yolo, _photos, conf=0.25, taille=416)))
+            _appareil, _nc, _threads_yolo = str(_yolo.device), len(_yolo.names), torch.get_num_threads()
+        finally:
+            torch.set_num_threads(_threads)  # YOLO change ce nombre
+        _sources = zs_s2["sources"]
+        _yolo_ok = np.zeros(len(y_vignettes), bool)
+        for _i, (_p, _b, _c) in enumerate(zip(_sources["chemin"], _sources["boite"], y_vignettes)):
+            _bx, _, _cl = _preds[_p]
+            if len(_bx):
+                _r = _iou(_b, _bx)
+                _j = int(np.argmax(_r))
+                _yolo_ok[_i] = _r[_j] >= 0.5 and _cl[_j] == _c
+        _grandes, _trouvees = [], []
+        for _p in _photos:
+            _boites, _classes = tp.lire_annotations(_p)
+            _bx, _, _cl = _preds[str(_p)]
+            for _b, _c in zip(_boites, _classes):
+                if _c < 5:
+                    _grandes.append(_b[2] - _b[0] >= 32 and _b[3] - _b[1] >= 32)
+                    _trouvees.append(bool((_iou(_b, _bx[_cl == _c]) >= 0.5).any()))
+        _cache = {"yolo": _yolo_ok, "clip_premier": _clip_premier, "duree": np.array(_duree),
+                  "threads_clip": np.array(_threads_clip), "threads_yolo": np.array(_threads_yolo),
+                  "appareil": np.array(_appareil), "classes_yolo": np.array(_nc),
+                  "grandes": np.array(_grandes), "trouvees": np.array(_trouvees), "photos": np.array(len(_photos))}
+        tp.sauver_cache("tp4_comparaison_s7", **_cache)
+
+    _photo = zs_s2["sources"]["photo"]
+    _partie = zs_s2["sources"]["partie"]
+    _yf = _cache["yolo"].astype(float)
+    _cr = zs_s2["justes"][zs_s2["retenue"]].astype(float)
+    _cm = zs_s2["justes"]["mots seuls, en anglais"].astype(float)
+
+    def _t(v, masque=None):
+        _masque = np.ones(len(v), bool) if masque is None else masque
+        _vm = v[_masque]
+        return (float(_vm.mean()), *intervalle_photos(lambda i: _vm[i].mean(), _photo[_masque]))
+
+    _noms = tp.PPE_CLASSES[:5]
+    _grandes, _trouvees = _cache["grandes"], _cache["trouvees"]
+    comparaison_s7 = {
+        "retenue": zs_s2["retenue"],
+        "yolo": _t(_yf),
+        "clip": _t(_cr),
+        "clip mots seuls": _t(_cm),
+        "yolo - clip": _t(_yf - _cr),
+        "yolo - clip mots seuls": _t(_yf - _cm),
+        "par classe": {_n: {"yolo": float(_yf[y_vignettes == _k].mean()), "clip": float(_cr[y_vignettes == _k].mean()),
+                            "écart": _t(_yf - _cr, y_vignettes == _k)} for _k, _n in enumerate(_noms)},
+        "par partie": {_s: {"n": int((_partie == _s).sum()), "yolo": float(_yf[_partie == _s].mean()),
+                            "clip": float(_cr[_partie == _s].mean()), "écart": _t(_yf - _cr, _partie == _s)}
+                       for _s in ("test", "val")},
+        "boîtes": {"total": int(len(_grandes)), "grandes": int(_grandes.sum()),
+                   "rappel grandes": (int(_trouvees[_grandes].sum()), int(_grandes.sum()),
+                                      *intervalle_exact(int(_trouvees[_grandes].sum()), int(_grandes.sum()))),
+                   "rappel petites": (int(_trouvees[~_grandes].sum()), int((~_grandes).sum()),
+                                      *intervalle_exact(int(_trouvees[~_grandes].sum()), int((~_grandes).sum()))),
+                   "manquées petites": float((~_grandes[~_trouvees]).mean())},
+        "photos": int(_cache["photos"]),
+        "classes yolo": int(_cache["classes_yolo"]),
+        "appareil": str(_cache["appareil"]),
+        "premier résultat s": float(_cache["duree"]),
+        "threads clip": int(_cache["threads_clip"]),
+        "threads après yolo": int(_cache["threads_yolo"]),
+        "clip premier conforme": bool(np.array_equal(_cache["clip_premier"], zs_s2["justes"][zs_s2["retenue"]])),
+    }
+    return (comparaison_s7,)
+
+
+@app.cell(hide_code=True)
+def _(comparaison_s7, compte_fr, ecart_fr, entier_fr, mo, nombre_fr, pourcent_fr, tp, valeurs_page, zs_s2):
+    # J'insère dans ma synthèse les chiffres du TD 2 et de ma comparaison
+    _question = """
     **Votre réponse :** comparez le YOLO fine-tuné du TD 2 et CLIP utilisé aujourd'hui, selon trois critères :
     le nombre d'images annotées nécessaires, le temps de calcul avant d'obtenir un premier résultat, et la
     qualité du résultat. Attention : les deux ne résolvent pas le même problème. Le YOLO localise 11 classes dans
     l'image entière ; CLIP nomme ici, parmi 5 classes, un objet déjà découpé. Dites ce qui se compare directement
     et ce qui ne se compare pas. Dans quel cas partiriez-vous d'un foundation model, dans quel cas d'un modèle
     spécialisé ?
+    """
+    _td2, _manquants = valeurs_page(tp.RACINE / "__marimo__" / "tp2_detection.html", {
+        "images": r"(\d+) images d'entraînement, 100 de validation, 200 de test, \d+ boîtes annotées",
+        "minutes": r"le modèle fourni en a reçu 20, soit (\d+) minutes",
+        "map50": r"fourni : 20 époques, 416 px (\d\.\d+) \d\.\d+",
+        "map50 court": r"fine-tuning court \(le vôtre\) (\d\.\d+) \d\.\d+",
+    })
+    _c = comparaison_s7
+    if _manquants or _c["retenue"] != "« safety ... »" or _c["appareil"] != "cpu" or not _c["clip premier conforme"]:
+        _sortie = mo.vstack([mo.md(_question + "\n    ...\n"), mo.callout(mo.md(
+            "Ma synthèse s'affiche quand quatre conditions sont réunies. La page du TD 2 donne chaque valeur une seule "
+            "fois. La formulation retenue est « safety ... ». YOLO a tourné sur le processeur. Le premier résultat de "
+            f"CLIP redonne mes classements. Valeurs non trouvées : {', '.join(_manquants) or 'aucune'}."), kind="warn")])
+    else:
+        _pc, _pt = _c["par classe"], _c["par partie"]
+        _b = _c["boîtes"]
+        _sortie = mo.md(_question + f"""
+    CLIP n'a besoin d'aucune image annotée et donne un résultat en quelques secondes. YOLO a demandé
+    {entier_fr(_td2["images"])} images annotées pour l'entraînement, et 100 pour la validation. Son entraînement a pris
+    {_td2["minutes"]} minutes, selon le texte de base du TD 2, sur une machine qu'il ne décrit pas. De mon côté, charger
+    CLIP, encoder les {entier_fr(len(zs_s2["réglage"]))} vignettes et les classer a pris
+    {nombre_fr(_c["premier résultat s"], 1)} s. C'est une seule mesure, sur le processeur de mon Mac avec
+    {_c["threads clip"]} threads, sans autre calcul en cours. Seul l'ordre de grandeur se compare donc.
 
-    ...
+    Il faut nuancer le zéro annotation. Ma phrase retenue a été choisie sur {entier_fr(zs_s2["partage"]["vignettes de réglage"])}
+    vignettes annotées. Les mots seuls de base n'en demandent aucune, et ils font {pourcent_fr(_c["clip mots seuls"])}.
+    Côté YOLO, le fine-tuning court du TD 2 n'atteignait qu'un mAP@0,5 de {nombre_fr(float(_td2["map50 court"]), 3)} sur
+    la validation. Le modèle fourni atteignait {nombre_fr(float(_td2["map50"]), 3)}.
+
+    Sur la qualité, l'écart entre les deux n'est pas établi. J'ai lancé YOLO sur les photos entières, sur le processeur,
+    au seuil de 0,25. Il nomme l'objet de {pourcent_fr(_c["yolo"])} des vignettes des photos de test et de validation.
+    CLIP avec « safety ... » en nomme {pourcent_fr(_c["clip"])}. L'écart vaut {ecart_fr(_c["yolo - clip"])} points. Il
+    vaut {ecart_fr(_pt["test"]["écart"])} sur les {_pt["test"]["n"]} vignettes de test. Il vaut
+    {ecart_fr(_pt["val"]["écart"])} sur les {_pt["val"]["n"]} vignettes de validation, que YOLO a vues à l'entraînement.
+
+    Le détail par classe est plus net. YOLO fait mieux sur les lunettes, de {ecart_fr(_pc["goggles"]["écart"])} points,
+    et sur les gants, de {ecart_fr(_pc["gloves"]["écart"])}. CLIP fait mieux sur les bottes, où l'écart de YOLO vaut
+    {ecart_fr(_pc["boots"]["écart"])}. Face aux mots seuls de base, YOLO garde {ecart_fr(_c["yolo - clip mots seuls"])}
+    points d'avance. Le choix de la phrase compte donc autant que le choix du modèle.
+
+    Le mAP du TD 2 et l'accuracy de CLIP ne se comparent pas directement. YOLO trouve et nomme {_c["classes yolo"]}
+    classes dans l'image entière, et non 11 comme le dit la question. CLIP nomme une classe parmi 5 dans une vignette
+    déjà découpée. Le mAP est mesuré sur les photos de validation, l'accuracy de CLIP sur des vignettes de test et de
+    validation.
+
+    Surtout, les vignettes ne gardent que les objets d'au moins 32 pixels de côté. C'est
+    {nombre_fr(100 * _b["grandes"] / _b["total"], 0)} % des {entier_fr(_b["total"])} objets des cinq classes. YOLO
+    retrouve {compte_fr(_b["rappel grandes"])} de ces grands objets, mais seulement {compte_fr(_b["rappel petites"])}
+    des petits. Le mAP mesure donc un problème plus dur, dont les cas difficiles manquent aux vignettes.
+
+    Je partirais d'un foundation model quand il n'y a pas d'annotation, quand les catégories changent, ou quand la
+    demande arrive en mots. Je choisirais un modèle spécialisé pour localiser des objets, surtout petits. Je le
+    choisirais aussi pour repérer un équipement absent, ce que CLIP ne sait pas faire. Un responsable sécurité qui
+    cherche des situations dans une banque d'images peut donc commencer avec CLIP. Un contrôle automatique du port des
+    équipements sur chaque photo demande un détecteur entraîné.
     """)
+    _sortie
     return
 
 
