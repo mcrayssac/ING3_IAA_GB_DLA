@@ -981,8 +981,8 @@ def _(mo):
 def _(np, similarite_cosinus):
     def rechercher(emb_requete, emb_corpus, k=5):
         """Indices des k éléments du corpus les plus proches de la requête (similarité cosinus décroissante)."""
-        # TODO 3
-        raise NotImplementedError("À compléter")
+        scores = similarite_cosinus(np.asarray(emb_requete)[None, :], emb_corpus)[0]
+        return np.argsort(-scores, kind="stable")[:k]
     return (rechercher,)
 
 
@@ -1057,8 +1057,7 @@ def _(mo):
 def _(np):
     def precision_a_k(indices, pertinents, k):
         """Proportion d'images pertinentes parmi les k premiers résultats."""
-        # TODO 4
-        raise NotImplementedError("À compléter")
+        return float(np.asarray(pertinents)[np.asarray(indices)[:k]].sum() / k)
     return (precision_a_k,)
 
 
@@ -1151,15 +1150,298 @@ def _(
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def precision_par_k(scores, pertinents, k_max):
+        """Je classe le corpus par score décroissant, dans le même ordre que rechercher, et je renvoie la précision à k
+        pour chaque k de 1 à k_max."""
+        ordre = np.argsort(-np.asarray(scores), kind="stable")[:k_max]
+        return np.cumsum(np.asarray(pertinents)[ordre]) / np.arange(1, k_max + 1)
+    return (precision_par_k,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def test_permutation(scores, pertinents, familles=None):
+        """Je calcule la précision moyenne (AP) du classement par score, puis celle de 2 000 classements où je mélange
+        les scores avec un générateur neuf de graine 0, à l'intérieur de chaque famille quand elles sont données. Je
+        renvoie l'AP, l'AP moyenne de ces classements au hasard et la p-valeur."""
+        from sklearn.metrics import average_precision_score
+
+        scores = np.asarray(scores)
+        ap = float(average_precision_score(pertinents, scores))
+        if familles is None:
+            groupes = [np.arange(len(scores))]
+        else:
+            groupes = [np.flatnonzero(np.asarray(familles) == f) for f in np.unique(familles)]
+        rng = np.random.default_rng(0)
+        hasard = []
+        for _ in range(2000):
+            melange = scores.copy()
+            for g in groupes:
+                melange[g] = rng.permutation(scores[g])
+            hasard.append(average_precision_score(pertinents, melange))
+        hasard = np.array(hasard)
+        return ap, float(hasard.mean()), float((1 + (hasard >= ap).sum()) / (len(hasard) + 1))
+    return (test_permutation,)
+
+
+@app.cell(hide_code=True)
+def _(similarite_cosinus):
+    def scenes(embeddings):
+        """Je relie deux images quand le cosinus de leurs embeddings CLIP dépasse 0,9 et je renvoie, pour chaque image,
+        le numéro de sa composante connexe, que j'appelle sa scène."""
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        return connected_components(csr_matrix(similarite_cosinus(embeddings, embeddings) > 0.9), directed=False)[1]
+    return (scenes,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    clip_modele,
+    clip_tokeniseur,
+    corpus,
+    emb_corpus,
+    intervalle_exact,
+    np,
+    precision_a_k,
+    precision_par_k,
+    presence,
+    rechercher,
+    similarite_cosinus,
+    test_permutation,
+    tp,
+):
+    # Je juge chaque requête texte de base contre son hasard
+    from scipy.stats import hypergeom as _hypergeom
+
+    _requetes = {
+        "helmet": "a person wearing a safety helmet",
+        "no_helmet": "a person without a helmet",
+        "vest": "a person wearing a high-visibility vest",
+        "goggles": "a person wearing safety goggles",
+        "gloves": "a person wearing work gloves",
+    }
+    _large = np.array([_p.name.startswith("source-") for _p in corpus])
+    _familles = np.where(_large, 0, 1)
+    _par_requete, _scores, _courbes, _touches = {}, {}, {}, 0
+    for (_cle, _texte), _e in zip(_requetes.items(), tp.encoder_textes(clip_modele, clip_tokeniseur, list(_requetes.values()))):
+        _pert = presence[:, tp.PPE_CLASSES.index(_cle)]
+        _s = similarite_cosinus(_e[None], emb_corpus)[0]
+        _idx = rechercher(_e, emb_corpus, 50)
+        _k10, _k50 = int(_pert[_idx[:10]].sum()), int(_pert[_idx].sum())
+        _touches += _k10
+        _r = {
+            "texte": _texte,
+            "hasard": float(_pert.mean()),
+            "p10": (precision_a_k(_idx, _pert, 10), *intervalle_exact(_k10, 10)),
+            "p hasard 10": float(_hypergeom.sf(_k10 - 1, len(_pert), int(_pert.sum()), 10)),
+            "p50": (precision_a_k(_idx, _pert, 50), *intervalle_exact(_k50, 50)),
+            "ap": test_permutation(_s, _pert),
+        }
+        if _cle in ("goggles", "gloves", "vest"):
+            _r["ap familles"] = test_permutation(_s, _pert, _familles)
+        if _cle in ("vest", "goggles"):
+            _r["ap plans larges"] = test_permutation(_s[_large], _pert[_large])
+            _r["positifs plans larges"] = int(_pert[_large].sum())
+        _par_requete[_cle] = _r
+        _scores[_cle] = _s
+        _courbes[_cle] = precision_par_k(_s, _pert, 50)
+
+    _aires, _hors = [], {_n: [] for _n in ("helmet", "goggles", "vest", "boots")}  # recadrage central de CLIP
+    for _p in corpus:
+        _l, _h = Image.open(_p).size
+        _b, _c = tp.lire_annotations(_p)
+        _m = min(_l, _h)
+        _x0, _y0 = (_l - _m) / 2, (_h - _m) / 2
+        _aires.append(_m * _m / (_l * _h))
+        _cx, _cy = (_b[:, 0] + _b[:, 2]) / 2, (_b[:, 1] + _b[:, 3]) / 2
+        _dehors = (_cx < _x0) | (_cx > _x0 + _m) | (_cy < _y0) | (_cy > _y0 + _m)
+        for _n in _hors:
+            _hors[_n] += list(_dehors[_c == tp.PPE_CLASSES.index(_n)])
+
+    requetes_s3 = {
+        "requêtes": _par_requete,
+        "courbes": _courbes,
+        "ensemble": (_touches / 50, *intervalle_exact(_touches, 50)),
+        "hasard moyen": float(np.mean([_r["hasard"] for _r in _par_requete.values()])),
+        "corrélation casque": float(np.corrcoef(_scores["helmet"], _scores["no_helmet"])[0, 1]),
+        "corpus": {"plans larges": int(_large.sum()), "plans serrés": int((~_large).sum()),
+                   "lunettes plans larges": float(presence[_large, 4].mean()),
+                   "lunettes plans serrés": float(presence[~_large, 4].mean())},
+        "recadrage": {"aire": float(np.mean(_aires)), "hors": {_n: float(np.mean(_o)) for _n, _o in _hors.items()}},
+    }
+    return (requetes_s3,)
+
+
+@app.cell(hide_code=True)
+def _(mo, np, plt, requetes_s3):
+    # Je trace la précision à k des cinq requêtes face à leur hasard
+    _fig, _ax = plt.subplots(figsize=(7, 3.6))
+    _ks = np.arange(1, 51)
+    for (_cle, _r), _couleur in zip(requetes_s3["requêtes"].items(), plt.rcParams["axes.prop_cycle"].by_key()["color"]):
+        _ax.plot(_ks, requetes_s3["courbes"][_cle], color=_couleur, label=_r["texte"])
+        _ax.axhline(_r["hasard"], color=_couleur, ls="--", lw=0.9)
+    _ax.axvline(10, color="gray", lw=0.6, ls=":")
+    _ax.set_xlabel("nombre de résultats k")
+    _ax.set_ylabel("précision à k")
+    _ax.set_ylim(0, 1.05)
+    _ax.set_title("Précision à k des cinq requêtes de base sur le corpus de 500 images", fontsize=9)
+    _ax.legend(fontsize=7, loc="lower right")
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        "Chaque ligne en pointillés montre le niveau du hasard pour la requête de même couleur. C'est la part du corpus "
+        "où l'équipement est annoté. La ligne verticale grise marque les dix résultats du tableau de base.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    Image,
+    clip_modele,
+    clip_pretraitement,
+    corpus,
+    dossier_ppe,
+    emb_corpus,
+    intervalle_photos,
+    np,
+    presence,
+    rechercher,
+    scenes,
+    tp,
+):
+    # Je note la recherche par l'image sur les requêtes de validation, puis de test
+    _cache = tp.charger_cache("tp4_images_s3")
+    if _cache is None:
+        _classes = [_i for _i in range(len(tp.PPE_CLASSES)) if tp.PPE_CLASSES[_i] != "Person"]
+        _pc = presence[:, _classes]
+        _large = np.array([_p.name.startswith("source-") for _p in corpus])
+        _hist = np.stack([tp.descripteur_pixels(Image.open(_p))[-48:] for _p in corpus])
+        _cache = {}
+        for _partie in ("val", "test"):
+            _chemins = tp.lister_images(dossier_ppe, _partie)
+            _emb = tp.encoder_images(clip_modele, clip_pretraitement, _chemins)
+            _notes = {"clip": [], "couleur": [], "hasard": [], "famille": []}
+            for _p, _e in zip(_chemins, _emb):
+                _q = np.zeros(len(tp.PPE_CLASSES), bool)
+                _q[tp.lire_annotations(_p)[1]] = True
+                _q = _q[_classes]
+                _inter, _union = (_q & _pc).sum(1), (_q | _pc).sum(1)
+                _jac = np.where(_union == 0, 1.0, _inter / np.maximum(_union, 1))  # aucune classe, images identiques
+                _notes["clip"].append(_jac[rechercher(_e, emb_corpus, 5)].mean())
+                _notes["couleur"].append(_jac[rechercher(tp.descripteur_pixels(Image.open(_p).convert("RGB"))[-48:], _hist, 5)].mean())
+                _notes["hasard"].append(_jac.mean())
+                _notes["famille"].append(_jac[_large == _p.name.startswith("source-")].mean())
+            for _m, _v in _notes.items():
+                _cache[f"{_partie}_{_m}"] = np.array(_v)
+            _cache[f"{_partie}_scenes"] = scenes(_emb)
+        tp.sauver_cache("tp4_images_s3", **_cache)
+
+    def _bilan(partie):
+        _n = {_m: _cache[f"{partie}_{_m}"] for _m in ("clip", "couleur", "hasard", "famille")}
+        _sc = _cache[f"{partie}_scenes"]
+
+        def _t(v):
+            return (float(v.mean()), *intervalle_photos(lambda i: v[i].mean(), _sc))
+
+        return {"clip": _t(_n["clip"]), "couleur": _t(_n["couleur"]), "hasard": float(_n["hasard"].mean()),
+                "famille": float(_n["famille"].mean()), "clip - couleur": _t(_n["clip"] - _n["couleur"]),
+                "couleur - famille": _t(_n["couleur"] - _n["famille"]),
+                "victoires clip": _t((_n["clip"] > _n["couleur"]).astype(float)),
+                "requêtes": len(_sc), "scènes": int(_sc.max()) + 1}
+
+    _validation = _bilan("val")
+    _choix = "CLIP" if _validation["clip - couleur"][1] > 0 else "histogrammes de couleur"
+    images_s3 = {"validation": _validation, "choix": _choix, "test": _bilan("test")}  # test lu après le choix
+    return (images_s3,)
+
+
+@app.cell(hide_code=True)
+def _(compte_fr, ecart_fr, images_s3, intervalle_fr, mo, nombre_fr, pourcent_fr, requetes_s3):
+    # J'insère dans ma réponse les chiffres des requêtes texte et image
+    _question = """
     **Votre réponse :** sur quoi chaque méthode s'appuie-t-elle pour juger que deux images se ressemblent ?
     Laquelle retrouve le *contenu* (ce que font les personnes, ce qu'elles portent) ? Comparez la précision
     des différentes requêtes : lesquelles réussissent, lesquelles échouent, et comment l'expliquez-vous ?
+    """
+    if images_s3["choix"] != "CLIP":
+        _sortie = mo.vstack([mo.md(_question + "\n    ...\n"), mo.callout(mo.md(
+            "Ma réponse s'affiche quand la recherche par l'image retient CLIP sur les requêtes de validation."), kind="warn")])
+    else:
+        _q, _v, _t = requetes_s3["requêtes"], images_s3["validation"], images_s3["test"]
+        _p10 = lambda _cle: f"{nombre_fr(_q[_cle]['p hasard 10'], 2)} (CLIP {round(10 * _q[_cle]['p10'][0])} sur 10)"
+        _sans = _q["no_helmet"]
+        _sans50 = compte_fr((round(50 * _sans["p50"][0]), 50, _sans["p50"][1], _sans["p50"][2]))
+        _hors = requetes_s3["recadrage"]["hors"]
+        _hors3 = [100 * _hors[_n] for _n in ("helmet", "goggles", "vest")]
+        _c = requetes_s3["corpus"]
+        _sortie = mo.md(_question + f"""
+    CLIP juge sur le sens de l'image, les histogrammes sur ses couleurs. Seul CLIP retrouve le contenu. CLIP a appris à
+    rapprocher des images et leurs légendes, sur un très grand nombre d'exemples du web. Deux images proches pour lui
+    montrent donc les mêmes objets. Les histogrammes, eux, comptent les couleurs sans savoir à quoi elles appartiennent.
 
-    ...
+    Pour les comparer, je prends chaque image comme requête. Je regarde quelle part de ses équipements annotés se
+    retrouve dans ses cinq premiers résultats, de 0 (aucun en commun) à 1 (les mêmes). Je choisis la méthode sur les
+    {_v["requêtes"]} images de validation. CLIP y obtient {intervalle_fr(_v["clip"], 3)}, contre
+    {intervalle_fr(_v["couleur"], 3)} pour la couleur. Sur les {_t["requêtes"]} images de test, mesurées après ce
+    choix, CLIP garde l'avance, avec {intervalle_fr(_t["clip"], 3)} contre {intervalle_fr(_t["couleur"], 3)}.
+
+    La couleur reconnaît surtout le type de plan, pas ce que portent les personnes. Elle ne fait pas mieux qu'une image
+    tirée au hasard parmi celles du même type de plan. L'écart vaut {ecart_fr(_v["couleur - famille"], 3, 1)} sur la
+    validation, et il n'est pas établi. CLIP, lui, gagne sur {pourcent_fr(_t["victoires clip"], 0)} des requêtes de
+    test.
+
+    Dix résultats ne suffisent pas à juger les requêtes texte. Ces équipements sont présents dans une grande partie du
+    corpus. Le casque, par exemple, est annoté dans {nombre_fr(100 * _q["helmet"]["hasard"], 0)} % des images. Un
+    classement au hasard fait donc souvent aussi bien que CLIP sur dix résultats. Il a une probabilité de
+    {_p10("helmet")} de faire au moins aussi bien pour le casque. Cette probabilité vaut {_p10("vest")} pour le gilet,
+    {_p10("goggles")} pour les lunettes et {_p10("gloves")} pour les gants.
+
+    Le classement complet, lui, montre que CLIP réussit ces quatre requêtes. Sa précision moyenne bat le hasard avec
+    p = {nombre_fr(max(_q[_k]["ap"][2] for _k in ("helmet", "vest", "goggles", "gloves")), 4)} au plus. Le dernier
+    graphique de cette étape montre chaque précision face à son niveau de hasard.
+
+    La requête « {_sans["texte"]} » échoue. Parmi ses 50 premiers résultats, {_sans50} sont justes, contre {nombre_fr(100 * _sans["hasard"], 0)} % au hasard. CLIP ne comprend pas la
+    négation. Ses scores pour cette phrase suivent ceux de la phrase avec casque, avec une corrélation de
+    {nombre_fr(requetes_s3["corrélation casque"], 2)}. Il renvoie donc surtout des personnes casquées.
+
+    Le score des lunettes vient en partie du type de plan. Les lunettes sont annotées dans
+    {nombre_fr(100 * _c["lunettes plans serrés"], 0)} % des gros plans, et dans {nombre_fr(100 * _c["lunettes plans larges"], 0)} %
+    des plans larges. Si je mélange les scores à l'intérieur de chaque type de plan, CLIP ne bat plus ce hasard qu'avec
+    p = {nombre_fr(_q["goggles"]["ap familles"][2], 3)}. Une bonne part de son score vient donc de ce qu'il reconnaît
+    un gros plan.
+
+    Dans les {_c["plans larges"]} plans larges, CLIP trouve quand même des lunettes. Sa précision moyenne y vaut
+    {nombre_fr(_q["goggles"]["ap plans larges"][0], 3)}, contre {nombre_fr(_q["goggles"]["ap plans larges"][1], 3)} au
+    hasard (p = {nombre_fr(_q["goggles"]["ap plans larges"][2], 3)}, {_q["goggles"]["positifs plans larges"]} images
+    avec des lunettes). Pour le gilet, il ne fait pas mieux que le hasard ({nombre_fr(_q["vest"]["ap plans larges"][0], 3)}
+    contre {nombre_fr(_q["vest"]["ap plans larges"][1], 3)}, p = {nombre_fr(_q["vest"]["ap plans larges"][2], 3)}). Les
+    personnes y font quelques pixels, et leurs équipements ne sont pas toujours annotés.
+
+    Enfin, CLIP ne regarde que le carré central de chaque image. Il voit en moyenne
+    {nombre_fr(100 * requetes_s3["recadrage"]["aire"], 0)} % de la surface. Le centre de {nombre_fr(min(_hors3), 0)} à
+    {nombre_fr(max(_hors3), 0)} % des casques, lunettes et gilets tombe en dehors.
     """)
+    _sortie
     return
 
 
@@ -1199,8 +1481,8 @@ def _(mo):
 @app.function
 def bruiter(x0, t, alphas_cumules, bruit):
     """Saute directement à l'étape t du bruitage : x_t = racine(ac) x0 + racine(1 - ac) bruit."""
-    # TODO 5
-    raise NotImplementedError("À compléter")
+    coef = alphas_cumules[t].reshape(-1, *[1] * (x0.dim() - 1))
+    return coef.sqrt() * x0 + (1 - coef).sqrt() * bruit
 
 
 @app.cell(hide_code=True)
@@ -1335,8 +1617,10 @@ def _(mo):
 @app.function
 def etape_debruitage(x_t, t, bruit_predit, betas, alphas, alphas_cumules, z):
     """Calcule x_(t-1) à partir de x_t et du bruit prédit. z : bruit frais, ignoré quand t == 0."""
-    # TODO 6
-    raise NotImplementedError("À compléter")
+    moyenne = (x_t - betas[t] / (1 - alphas_cumules[t]).sqrt() * bruit_predit) / alphas[t].sqrt()
+    if t == 0:
+        return moyenne
+    return moyenne + betas[t].sqrt() * z
 
 
 @app.cell(hide_code=True)
@@ -1385,14 +1669,188 @@ def _(
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(Debruiteur2D, torch, tp):
+    def entrainer_debruiteur(nuage, iterations):
+        """J'entraîne un Debruiteur2D comme la cellule de base, avec la graine 0 et les mêmes réglages, pendant le nombre
+        d'itérations demandé, et je le renvoie en mode évaluation."""
+        _, _, cumules = tp.planning_diffusion()
+        tp.fixer_graine(0)
+        modele = Debruiteur2D()
+        optimiseur = torch.optim.Adam(modele.parameters(), lr=2e-3)
+        for _ in range(iterations):
+            x0 = nuage[torch.randint(0, len(nuage), (256,))]
+            t = torch.randint(0, len(cumules), (256,))
+            bruit = torch.randn_like(x0)
+            perte = ((modele(bruiter(x0, t, cumules, bruit), t) - bruit) ** 2).mean()
+            optimiseur.zero_grad()
+            perte.backward()
+            optimiseur.step()
+        return modele.eval()
+    return (entrainer_debruiteur,)
+
+
+@app.cell(hide_code=True)
+def _(np, torch, tp):
+    def generer_points(modele, sans_z=False):
+        """Je génère 2 000 points comme la cellule de base, avec la graine 1 et mon etape_debruitage, et avec un bruit
+        frais z nul à chaque étape quand sans_z est vrai."""
+        b, a, cumules = tp.planning_diffusion()
+        torch.manual_seed(1)
+        x = torch.randn(2000, 2)
+        with torch.no_grad():
+            for t in range(len(b) - 1, -1, -1):
+                eps = modele(x, torch.full((len(x),), t))
+                x = etape_debruitage(x, t, eps, b, a, cumules, torch.zeros_like(x) if sans_z else torch.randn_like(x))
+        return x.numpy().astype(np.float64)
+    return (generer_points,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def mesures_points(generes, entrainement, frais):
+        """Je compare un nuage généré aux points d'entraînement. Je renvoie le nombre de copies (à moins de 1e-4 d'un
+        point d'entraînement), la part de quasi-copies (à moins de 1e-3), la distance médiane au plus proche point
+        d'entraînement, la part de points égarés (à plus de 0,1 de tous), la couverture (la part des points
+        d'entraînement qui ont un point généré à moins de deux fois la distance médiane entre deux voisins
+        d'entraînement), la distance d'énergie au nuage frais et le rayon moyen."""
+        from scipy.spatial import cKDTree
+        from scipy.spatial.distance import cdist
+
+        arbre = cKDTree(entrainement)
+        voisin = float(np.median(arbre.query(entrainement, k=2)[0][:, 1]))
+        d = arbre.query(generes)[0]
+        n, m = len(generes), len(frais)
+        energie = (2 * cdist(generes, frais).mean() - cdist(generes, generes).sum() / (n * (n - 1))
+                   - cdist(frais, frais).sum() / (m * (m - 1)))
+        return {"copies": int((d <= 1e-4).sum()), "quasi-copies": float((d <= 1e-3).mean()),
+                "distance médiane": float(np.median(d)), "égarés": float((d > 0.1).mean()),
+                "couverture": float((cKDTree(generes).query(entrainement)[0] <= 2 * voisin).mean()),
+                "énergie": float(energie), "rayon": float(np.linalg.norm(generes, axis=1).mean())}
+    return (mesures_points,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_s4 = mo.ui.run_button(label="Lancer mes six entraînements sur les trois formes (environ 50 secondes)")
+    bouton_s4
+    return (bouton_s4,)
+
+
+@app.cell(hide_code=True)
+def _(bouton_s4, entrainer_debruiteur, generer_points, intervalle_exact, mesures_points, mo, np, ok_todo6, torch, tp):
+    # J'entraîne et je génère sur les trois formes, avec et sans bruit frais
+    tp.bloquer_si(not ok_todo6, mo, "Terminez le TODO 6 d'abord.")
+    _formes = {"deux lunes": "lunes", "spirale": "spirale", "anneaux": "anneaux"}
+    _cache = tp.charger_cache("tp4_points_s4")
+    if _cache is None:
+        mo.stop(not tp.lance(bouton_s4), mo.md("Cliquez sur mon bouton pour lancer les six entraînements."))
+        _cache = {}
+        for _forme, _cle in _formes.items():
+            _nuage = torch.tensor(tp.points_2d(3000, _forme))
+            _m3, _m12 = entrainer_debruiteur(_nuage, 3000), entrainer_debruiteur(_nuage, 12000)
+            _cache[f"{_cle}_3000"] = generer_points(_m3)
+            _cache[f"{_cle}_sans_z"] = generer_points(_m3, sans_z=True)
+            _cache[f"{_cle}_12000"] = generer_points(_m12)
+        tp.sauver_cache("tp4_points_s4", **_cache)
+
+    _mesures, _ponts, _entrainement = {}, {}, {}
+    for _forme, _cle in _formes.items():
+        _tr = tp.points_2d(3000, _forme).astype(np.float64)
+        _frais = tp.points_2d(2000, _forme, graine=1).astype(np.float64)
+        _entrainement[_cle] = _tr
+        _mesures[_cle] = {_run: mesures_points(_cache[f"{_cle}_{_run}"], _tr, _frais) for _run in ("3000", "sans_z", "12000")}
+        _mesures[_cle]["frais"] = mesures_points(_frais, _tr, tp.points_2d(2000, _forme, graine=2).astype(np.float64))
+    for _run in ("3000", "12000"):
+        _rayon = np.linalg.norm(_cache[f"anneaux_{_run}"], axis=1)
+        _ponts[_run] = float(((_rayon >= 0.65) & (_rayon <= 1.05)).mean())
+    points_s4 = {"mesures": _mesures, "pont anneaux": _ponts, "copies ic": intervalle_exact(0, 2000),
+                 "nuages": _cache, "entraînement": _entrainement, "formes": _formes}
+    return (points_s4,)
+
+
+@app.cell(hide_code=True)
+def _(mo, plt, points_s4):
+    # Je montre les points générés des trois formes
+    _fig, _axes = plt.subplots(3, 3, figsize=(8, 8))
+    _colonnes = (("3000", "3 000 itérations, avec z"), ("sans_z", "3 000 itérations, z = 0"),
+                 ("12000", "12 000 itérations, avec z"))
+    for _i, (_forme, _cle) in enumerate(points_s4["formes"].items()):
+        for _j, (_run, _titre) in enumerate(_colonnes):
+            _a = _axes[_i, _j]
+            _tr, _g = points_s4["entraînement"][_cle], points_s4["nuages"][f"{_cle}_{_run}"]
+            _a.scatter(_tr[:, 0], _tr[:, 1], s=1, color="lightgray")
+            _a.scatter(_g[:, 0], _g[:, 1], s=1, color="tab:blue")
+            _a.set_xlim(-3, 3)
+            _a.set_ylim(-3, 3)
+            _a.set_xticks([])
+            _a.set_yticks([])
+            _a.set_title(f"{_forme}, {_titre}", fontsize=8)
+    _fig.suptitle("Points générés (bleu) sur les points d'entraînement (gris)", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        "Chaque ligne montre une forme. J'entraîne et je génère avec les mêmes graines que la cellule de base. La "
+        "colonne du milieu reprend le modèle de gauche, avec z = 0 à chaque étape.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(entier_fr, mo, nombre_fr, points_s4):
+    # J'insère dans ma réponse les chiffres de mes six entraînements
+    _m = points_s4["mesures"]
+    _f = list(points_s4["formes"].values())
+    _plage = lambda _run, _cle, _e=100, _d=0: (f"{nombre_fr(_e * min(_m[_k][_run][_cle] for _k in _f), _d)} à "
+                                              f"{nombre_fr(_e * max(_m[_k][_run][_cle] for _k in _f), _d)}")
+    _copies = sum(_m[_k][_run]["copies"] for _k in _f for _run in ("3000", "sans_z", "12000"))
+    _haut = points_s4["copies ic"][1]
+    mo.md(f"""
     **Votre réponse :** les points générés sont-ils des copies des points d'entraînement, ou de nouveaux points
     qui suivent la même forme ? Que se passe-t-il si vous supprimez le bruit frais $z$ dans votre TODO 6
     (essayez, puis remettez-le) ?
 
-    ...
+    Ce sont de nouveaux points qui suivent la forme. Ils sont flous parce que l'entraînement de base est court. J'ai
+    généré neuf nuages de {entier_fr(2000)} points sur les trois formes. Ils contiennent {entier_fr(_copies)} copie d'un
+    point d'entraînement, à 1e-4 près. Le taux de copies est donc au plus de {nombre_fr(100 * _haut, 2)} % par nuage.
+
+    Les points presque copiés, à moins de 1e-3, sont rares. Ils font {_plage("3000", "quasi-copies", 100, 2)} % des
+    points générés après 3 000 itérations. Un nouvel échantillon tiré de la vraie forme en contient autant, de
+    {_plage("frais", "quasi-copies", 100, 2)} %. Le modèle a donc appris une zone autour de la forme, pas une liste de
+    points.
+
+    Le flou vient surtout de la durée d'entraînement. Après les 3 000 itérations de base, {_plage("3000", "égarés")} %
+    des points sont à plus de 0,1 de tout point d'entraînement. Un nouvel échantillon de la vraie forme en a
+    {nombre_fr(100 * max(_m[_k]["frais"]["égarés"] for _k in _f), 0)} %. Les anneaux sortent aussi reliés par un pont,
+    qui regroupe {nombre_fr(100 * points_s4["pont anneaux"]["3000"], 0)} % de leurs points.
+
+    Avec 12 000 itérations, les points égarés tombent à {_plage("12000", "égarés", 100, 1)} %. Le pont des anneaux tombe
+    à {nombre_fr(100 * points_s4["pont anneaux"]["12000"], 0)} % (première et troisième colonnes du dernier graphique
+    de cette étape). Un entraînement plus long dessine donc la forme beaucoup plus nettement.
+
+    Sans le bruit frais z, le nuage s'écrase vers le centre (colonne du milieu). Sa distance moyenne au centre tombe à
+    {_plage("sans_z", "rayon", 1, 2)}, contre {_plage("3000", "rayon", 1, 2)} avec z. Il ne couvre plus que
+    {_plage("sans_z", "couverture", 100, 1)} % des points d'entraînement, contre {_plage("3000", "couverture")} % avec z.
+    Sans z, chaque étape va vers la position moyenne prédite. Tous les points finissent donc aux mêmes endroits, et la
+    diversité disparaît.
+
+    Je l'ai montré dans ma propre génération, en passant z = 0 à mon TODO 6 sans le modifier. Retirer z du TODO 6
+    ferait échouer le test de base. Les cellules qui génèrent des points et des images s'arrêteraient alors, et je ne
+    verrais pas l'effet demandé.
     """)
     return
 
