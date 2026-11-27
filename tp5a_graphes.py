@@ -1416,8 +1416,13 @@ def _(mo):
 def _(np):
     def recommander(embeddings, noeud, k, deja_lies):
         """Indices des k nœuds les plus similaires à `noeud`, hors lui-même et hors `deja_lies`."""
-        # TODO 3
-        raise NotImplementedError("À compléter")
+        E = np.asarray(embeddings)
+        normes = np.maximum(np.linalg.norm(E, axis=1), 1e-12)
+        E_norm = E / normes[:, None]                 # nouveau tableau, l'entrée reste intacte
+        similarites = E_norm @ E_norm[noeud]
+        similarites[noeud] = -np.inf
+        similarites[list(deja_lies)] = -np.inf
+        return np.argsort(-similarites, kind="stable")[:k]
     return (recommander,)
 
 
@@ -1480,20 +1485,339 @@ def _(
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def retirer_citations(A, lignes):
+        """Je renvoie une copie de l'adjacence où les citations données sont retirées dans les deux sens."""
+        A = A.clone()
+        A[lignes[:, 0], lignes[:, 1]] = 0
+        A[lignes[:, 1], lignes[:, 0]] = 0
+        return A
+    return (retirer_citations,)
+
+
+@app.cell(hide_code=True)
+def _(GCN, normaliser_adjacence, torch, tp):
+    def construire_embeddings(cora, A):
+        """Je refais la chaîne de base de l'étape 5 sur le graphe A. J'entraîne le GCN à 64 dimensions cachées avec
+        l'entraînement de base, graine 0, et je garde les poids de la dernière époque comme la cellule de base. Je
+        renvoie les quatre embeddings, les 7 sorties du GCN, la liste des voisins de chaque article et son degré."""
+        A_norm = normaliser_adjacence(A)
+        gcn = GCN(cache=64)
+        tp.entrainer_noeuds(gcn, cora["X"], A_norm, cora["y"], cora["train"], cora["val"], cora["test"])
+        gcn.eval()
+        with torch.no_grad():
+            sorties, cache = gcn(cora["X"], A_norm, renvoyer_cache=True)
+        embeddings = {"mots": cora["X"].numpy(), "adjacence": (A + torch.eye(len(A))).numpy(),
+                      "propages": (A_norm @ A_norm @ cora["X"]).numpy(), "gcn": cache.numpy()}
+        voisins = [torch.nonzero(A[i]).flatten().tolist() for i in range(len(A))]
+        return embeddings, sorties.numpy(), voisins, A.sum(1).numpy()
+    return (construire_embeddings,)
+
+
+@app.cell(hide_code=True)
+def _(np, recommander):
+    def rappels(embedding, paires, voisins):
+        """Je renvoie, pour chaque paire (requête, cible), 1 si la cible est parmi les 20 suggestions de recommander
+        pour la requête, et 0 sinon."""
+        return np.array([int(v in recommander(embedding, int(u), 20, voisins[int(u)])) for u, v in paires],
+                        dtype=np.uint8)
+    return (rappels,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def popularite(degres, paires, voisins):
+        """Je recommande les 20 articles de plus fort degré, sans la requête ni ses voisins connus, les ex aequo allant
+        à l'indice le plus bas, et je renvoie 1 pour chaque paire dont la cible est parmi eux."""
+        ordre = np.argsort(-degres, kind="stable")
+        trouvees = []
+        for u, v in paires:
+            exclus = set(voisins[int(u)]) | {int(u)}
+            trouvees.append(int(v in [i for i in ordre[:20 + len(exclus)] if i not in exclus][:20]))
+        return np.array(trouvees, dtype=np.uint8)
+    return (popularite,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def graphe_froid(A, graine):
+        """Je tire 100 articles d'au moins une citation avec la graine 100 + graine, je retire toutes leurs citations,
+        et je renvoie le graphe réduit et les articles tirés."""
+        froids = np.random.default_rng(100 + graine).choice(np.flatnonzero(A.sum(1).numpy() >= 1), 100, replace=False)
+        A = A.clone()
+        A[froids, :] = 0
+        A[:, froids] = 0
+        return A, froids
+    return (graphe_froid,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_reco_s5 = mo.ui.run_button(label="Lancer ma recommandation dans les deux sens, avec validation (environ 1 minute)")
+    bouton_reco_s5
+    return (bouton_reco_s5,)
+
+
+@app.cell(hide_code=True)
+def _(
+    bouton_reco_s5,
+    construire_embeddings,
+    cora,
+    graphe_froid,
+    intervalle_graines,
+    intervalle_items,
+    mo,
+    np,
+    ok_todo1,
+    ok_todo2,
+    ok_todo3,
+    popularite,
+    rappels,
+    retirer_citations,
+    torch,
+    tp,
+):
+    # Je refais la recommandation de base, dans les deux sens, avec une validation et un démarrage à froid
+    _couts = ["popularite", "mots", "adjacence", "propages", "gcn"]
+
+    def _tous(emb, deg, paires, voisins):
+        """Je renvoie les citations retrouvées par les cinq candidats sur ces paires."""
+        _ok = {n: rappels(emb[n], paires, voisins) for n in _couts[1:]}
+        _ok["popularite"] = popularite(deg, paires, voisins)
+        return _ok
+
+    def _calculer():
+        """Je fais les calculs de l'étape 5 et je renvoie les tableaux à sauver."""
+        _ar = cora["aretes"]
+        _idx = np.random.default_rng(0).choice(len(_ar), 500, replace=False)
+        _cachees = _ar[_idx]
+        _A = retirer_citations(cora["A"], _cachees)
+        _emb, _sorties, _vois, _deg = construire_embeddings(cora, _A)
+        _r = {}
+        for _d, _paires in [("prof", _cachees), ("enonce", _cachees[:, ::-1])]:
+            for _n, _v in _tous(_emb, _deg, _paires, _vois).items():
+                _r[f"test_{_d}_{_n}"] = _v
+        _r["test_prof_sorties"] = rappels(_sorties, _cachees, _vois)
+        _H = _emb["gcn"].astype(np.float64)
+        _sv = np.linalg.svd(_H - _H.mean(0), compute_uv=False)
+        _Ai = _emb["adjacence"]
+        _r.update(var7=np.array((_sv[:7] ** 2).sum() / (_sv ** 2).sum()),
+                  sans_commun=np.array(sum((_Ai[u] * _Ai[v]).sum() == 0 for u, v in _cachees)),
+                  hasard=np.array(np.mean([20 / (len(_A) - 1 - len(_vois[int(u)])) for u in _cachees[:, 0]])))
+        _restantes = np.setdiff1d(np.arange(len(_ar)), _idx)
+        _presentes = _restantes[_A[_ar[_restantes, 0], _ar[_restantes, 1]].numpy() == 1]
+        _val = _ar[_presentes[np.random.default_rng(2026).choice(len(_presentes), 500, replace=False)]]
+        _paires_test = {frozenset((int(u), int(v))) for u, v in _cachees}
+        _r["val_partagees"] = np.array(sum(frozenset((int(u), int(v))) in _paires_test for u, v in _val))
+        _Av = retirer_citations(_A, _val)
+        _embv, _, _voisv, _degv = construire_embeddings(cora, _Av)
+        for _d, _paires in [("prof", _val), ("enonce", _val[:, ::-1])]:
+            for _n, _v in _tous(_embv, _degv, _paires, _voisv).items():
+                _r[f"val_{_d}_{_n}"] = _v
+        _morceaux = {}
+        for _s in mo.status.progress_bar(range(5), title="Démarrage à froid, cinq ensembles"):
+            _Af, _froids = graphe_froid(cora["A"], _s)
+            _embf, _, _voisf, _degf = construire_embeddings(cora, _Af)
+            _aller = np.array([(c, w) for c in _froids for w in torch.nonzero(cora["A"][c]).flatten().tolist()])
+            for _d, _paires in [("requete", _aller), ("cible", _aller[:, ::-1])]:
+                for _n, _v in _tous(_embf, _degf, _paires, _voisf).items():
+                    _morceaux.setdefault(f"froid_{_d}_{_n}", []).append(_v)
+                _morceaux.setdefault(f"froid_{_d}_ensemble", []).append(np.full(len(_paires), _s))
+        _r.update({k: np.concatenate(v) for k, v in _morceaux.items()})
+        return _r
+
+    def _choisir(r, d):
+        """J'applique ma règle de choix sur la validation dans un sens donné."""
+        _m = {n: float(r[f"val_{d}_{n}"].mean()) for n in _couts}
+        _tete = max(_couts, key=lambda n: _m[n])
+        _ex = [n for n in _couts if n == _tete or (lambda i: i[1] <= 0 <= i[2])(
+            intervalle_items(r[f"val_{d}_{n}"].astype(float) - r[f"val_{d}_{_tete}"]))]
+        _choix = _ex[0]
+        _second = max([n for n in _couts if n != _choix], key=lambda n: _m[n])
+        _v = {n: r[f"val_{d}_{n}"].astype(float) for n in _couts}
+        _sortie = {"val": {n: intervalle_items(_v[n]) for n in _couts}, "choix": _choix, "second": _second, "choix-second": intervalle_items(_v[_choix] - _v[_second]),
+                   "choix-gcn": intervalle_items(_v[_choix] - _v["gcn"])}
+        return _sortie
+
+    def _resumer(r):
+        """Je calcule les valeurs que citent mes réponses et la fiche."""
+        _t = {d: {n: r[f"test_{d}_{n}"].astype(float) for n in _couts} for d in ["prof", "enonce"]}
+        _t["prof"]["sorties"] = r["test_prof_sorties"].astype(float)
+        _s = {"test": {d: {n: intervalle_items(v) for n, v in _t[d].items()} for d in _t}}
+        _affiche = {n: f"{_t['prof'][n].mean():.1%}" for n in ["mots", "adjacence", "propages", "gcn"]}
+        _s["identique"] = _affiche == {"mots": "25.4%", "adjacence": "39.6%", "propages": "52.4%", "gcn": "17.0%"}
+        _p = _t["prof"]
+        _s["ecarts"] = {"propages-adjacence": intervalle_items(_p["propages"] - _p["adjacence"]),
+                        "propages-gcn": intervalle_items(_p["propages"] - _p["gcn"]),
+                        "sorties-gcn": intervalle_items(_p["sorties"] - _p["gcn"]),
+                        "sorties-mots": intervalle_items(_p["sorties"] - _p["mots"]),
+                        "enonce propages-adjacence": intervalle_items(_t["enonce"]["propages"] - _t["enonce"]["adjacence"])}
+        for _cle in ["var7", "sans_commun", "hasard", "val_partagees"]:
+            _s[_cle] = float(r[_cle])
+        _s["choix"] = {d: _choisir(r, d) for d in ["prof", "enonce"]}
+        _froid = {}
+        for _d in ["requete", "cible"]:
+            _ens = r[f"froid_{_d}_ensemble"]
+            _froid[_d] = {n: intervalle_graines([r[f"froid_{_d}_{n}"][_ens == e].mean() for e in range(5)])
+                          for n in _couts}
+            _froid[_d]["propages-mots"] = intervalle_items(r[f"froid_{_d}_propages"].astype(float)
+                                                           - r[f"froid_{_d}_mots"])
+        _s["froid"] = _froid
+        return _s
+
+    _sauve = tp.charger_cache("tp5a_reco_s5")
+    if not (ok_todo1 and ok_todo2 and ok_todo3):
+        reco_s5 = None
+        _sortie = mo.md("Ma recommandation attend que les TODO 1 à 3 soient réussis.")
+    elif tp.lance(bouton_reco_s5):
+        _brut = _calculer()
+        tp.sauver_cache("tp5a_reco_s5", **_brut)
+        reco_s5 = _resumer(_brut)
+        _sortie = mo.md("Ma recommandation dans les deux sens, ma validation et mon démarrage à froid sont calculés et "
+                        "sauvés.")
+    elif _sauve is not None:
+        reco_s5 = _resumer(_sauve)
+        _sortie = mo.md("Ma recommandation est rechargée depuis sa sauvegarde.")
+    else:
+        reco_s5 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour lancer ma recommandation.")
+    if reco_s5 is not None and not reco_s5["identique"]:
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md("Ma reconstruction ne redonne pas les quatre rappels du tableau "
+                                                       "de base."), kind="warn")])
+    _sortie
+    return (reco_s5,)
+
+
+@app.cell(hide_code=True)
+def _(mo, np, plt, reco_s5):
+    # Je trace le rappel des candidats dans les deux sens
+    mo.stop(reco_s5 is None, mo.md("Mon graphique de la recommandation attend mon calcul."))
+    _noms = {"popularite": "popularité", "mots": "mots", "adjacence": "lignes d'adjacence",
+             "propages": "mots propagés", "gcn": "couche cachée du GCN", "sorties": "sorties du GCN"}
+    _fig, _ax = plt.subplots(figsize=(8, 3.2))
+    _x = np.arange(len(_noms))
+    for _i, (_d, _lab, _coul) in enumerate([("prof", "sens de la cellule de base (l'article cité cherche)", "#1f77b4"),
+                                            ("enonce", "sens de l'énoncé (l'article citant cherche)", "#ff7f0e")]):
+        _cles = [n for n in _noms if n in reco_s5["test"][_d]]
+        _v = np.array([reco_s5["test"][_d][n] for n in _cles]) * 100
+        _xs = np.array([list(_noms).index(n) for n in _cles]) + (_i - 0.5) * 0.38
+        _ax.bar(_xs, _v[:, 0], width=0.38, color=_coul, label=_lab,
+                yerr=[_v[:, 0] - _v[:, 1], _v[:, 2] - _v[:, 0]], capsize=3)
+    _ax.axhline(100 * reco_s5["hasard"], color="#d62728", ls="--", lw=1, label="hasard")
+    _ax.set_xticks(_x, list(_noms.values()), fontsize=7.5)
+    _ax.set_ylabel("citations retrouvées dans les 20 premières (%)", fontsize=8)
+    _ax.set_title("Les 500 citations cachées de base, retrouvées dans les deux sens", fontsize=9)
+    _ax.legend(fontsize=7)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md("Chaque barre donne sa part de citations retrouvées avec son intervalle à 95 % sur les 500 "
+                           "citations. Les sorties du GCN ne sont mesurées que dans le sens de la cellule de base.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(ecart_fr, mo, nombre_fr, pourcent_fr, reco_s5):
+    # J'insère sous chaque question les chiffres de ma recommandation
+    _q1 = r"""
     **Votre réponse :**
 
     1. Votre pronostic était-il le bon ? Quel embedding gagne, et a-t-il demandé un entraînement ?
+    """
+    _q2 = r"""
     2. Le GCN est le meilleur modèle pour classer les thèmes. Pourquoi sa couche cachée est-elle si mal placée
        ici ? Indice : de quelle information a-t-on besoin pour distinguer 7 thèmes, et de quelle information
        pour distinguer deux articles du même thème ?
+    """
+    _q3 = r"""
     3. Transposez à un site de commerce en ligne : que seraient les nœuds, les arêtes, les caractéristiques, et
        qu'est-ce qu'une « citation cachée » ?
+    """
+    if reco_s5 is None:
+        _sortie = mo.vstack([mo.md(_q1 + _q2 + _q3 + "\n    ...\n"), mo.callout(mo.md(
+            "Mes réponses s'affichent quand mon bouton de cette étape a tourné, ou que son résultat est sauvé."),
+            kind="warn")])
+    else:
+        _r = reco_s5
+        _t, _te = _r["test"]["prof"], _r["test"]["enonce"]
+        _v, _ve = _r["choix"]["prof"], _r["choix"]["enonce"]
+        _f = _r["froid"]
+        _p = lambda _x: pourcent_fr(_x)
+        _e = lambda _x: ecart_fr(_x)
+        _noms = {"popularite": "la popularité", "mots": "les mots", "adjacence": "les lignes d'adjacence",
+                 "propages": "les mots propagés", "gcn": "la couche cachée du GCN"}
+        _sortie = mo.md(_q1 + f"""
+    Mon pronostic par défaut était la couche cachée du GCN. Comme les mots propagés, elle combine les mots d'un
+    article et ceux de ses voisins. C'est aussi le seul des quatre embeddings qui apprend, à partir de 140 étiquettes
+    de thème. À l'étape 4, le GCN fait jeu égal avec le GAT, en tête pour classer les thèmes. Je pensais donc que sa
+    couche cachée décrirait le mieux un article.
 
-    ...
+    Ce pronostic était faux. Les mots propagés gagnent, sans aucun entraînement. Ils retrouvent {_p(_t["propages"])}
+    des citations cachées. Ils dépassent de {_e(_r["ecarts"]["propages-adjacence"])} points les lignes d'adjacence,
+    le deuxième embedding, sur les mêmes citations. Leur écart avec la couche cachée du GCN vaut {_e(_r["ecarts"]["propages-gcn"])} points.
+
+    La cellule de base cherche dans le sens inverse de l'énoncé. Elle part de l'article cité et cherche l'article qui
+    le cite. L'énoncé demande de suggérer à un auteur des articles à citer. Dans ce sens, les mots propagés
+    retrouvent {_p(_te["propages"])}, avec {_e(_r["ecarts"]["enonce propages-adjacence"])} points d'avance sur les
+    lignes d'adjacence.
+
+    J'ai fait mon choix sur 500 autres citations cachées. Aucune d'elles ne relie deux articles d'une citation de base
+    ({int(_r["val_partagees"])} en commun). Sur ces citations, je retiens {_noms[_v["choix"]]} dans le sens de la cellule.
+    Leur écart avec {_noms[_v["second"]]} y vaut {_e(_v["choix-second"])} points. Dans le sens de l'énoncé, je
+    retiens {_noms[_ve["choix"]]}, avec un écart de {_e(_ve["choix-second"])} points sur
+    {_noms[_ve["second"]]}.
+
+    La popularité suggère les articles les plus cités. Elle retrouve {_p(_t["popularite"])} dans le sens de la
+    cellule et {_p(_te["popularite"])} dans celui de l'énoncé. Les lignes d'adjacence ne peuvent pas retrouver
+    {int(_r["sans_commun"])} des 500 citations, car leurs deux articles n'ont plus aucun voisin commun. Le hasard en
+    retrouverait {nombre_fr(100 * _r["hasard"], 2)} %.
+    """ + _q2 + f"""
+    La couche cachée du GCN a appris à séparer 7 thèmes, pas des articles. Sept directions portent
+    {nombre_fr(100 * _r["var7"], 1)} % de sa variance. Deux articles du même thème s'y ressemblent donc, que l'un cite l'autre ou non.
+    Elle ne retrouve que {_p(_t["gcn"])} des citations.
+
+    Pour distinguer deux articles du même thème, il faut le détail de leurs mots et de leurs voisins. La
+    classification n'en a pas besoin, donc le réseau l'a effacé. Les 7 sorties du même réseau retrouvent
+    {_p(_t["sorties"])}, soit {_e(_r["ecarts"]["sorties-gcn"])} points de plus que sa couche cachée. Leur écart avec
+    les mots seuls vaut {_e(_r["ecarts"]["sorties-mots"])} points, donc les deux font jeu égal.
+    """ + _q3 + f"""
+    Sur un site de commerce en ligne, les nœuds seraient les produits, et les clients si on les garde. Les arêtes
+    seraient les achats, ou deux produits achetés dans le même panier. Les caractéristiques seraient la description,
+    la catégorie et le prix. Une citation cachée serait un achat passé retiré de l'historique. Le système doit le
+    retrouver parmi ses 20 premières suggestions.
+
+    Un site recommande du client vers le produit, comme l'énoncé et non comme la cellule de base. Le sens change les
+    baselines. Ici, la popularité passe de {_p(_t["popularite"])} à {_p(_te["popularite"])} quand la requête est
+    l'article citant.
+
+    Un nouveau produit pose un autre problème. J'ai retiré toutes les citations de 100 articles, sur cinq tirages.
+    Quand l'article sans citation est la requête, l'écart des mots propagés avec ses mots seuls vaut
+    {_e(_f["requete"]["propages-mots"])} points. Quand il est la cible, cet écart vaut
+    {_e(_f["cible"]["propages-mots"])} points, car sa ligne ne contient que ses propres mots. Un nouveau produit se
+    retrouve donc par sa description, et un nouveau client profite de la propagation.
     """)
+    if reco_s5 is not None and (reco_s5["choix"]["prof"]["choix"] != "propages"
+                                or reco_s5["choix"]["enonce"]["choix"] != "propages"
+                                or not reco_s5["ecarts"]["sorties-mots"][1] <= 0 <= reco_s5["ecarts"]["sorties-mots"][2]):
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md("Ma validation ne retient pas les mots propagés dans les deux "
+                                                       "sens, ou les sorties du GCN ne font plus jeu égal avec les mots. "
+                                                       "Mes réponses doivent être reprises."), kind="warn")])
+    _sortie
     return
 
 
@@ -1519,17 +1843,10 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
-    | Rubrique | Classer des articles avec 140 étiquettes | Recommander des citations |
-    |---|---|---|
-    | Baselines classiques et leurs scores | ... | ... |
-    | Méthode retenue et pourquoi | ... | ... |
-    | Score obtenu | ... | ... |
-    | Le deep learning est-il justifié ? | ... | ... |
-    | Limite principale pour un graphe industriel (millions de nœuds, nouveaux nœuds chaque jour) | ... | ... |
-
+@app.cell(hide_code=True)
+def _(classiques_s2, cora, ecart_fr, intervalle_items, mo, modeles_s4, nombre_fr, pourcent_fr, reco_s5):
+    # Je remplis la fiche de base avec mes choix faits sur la validation
+    _plus_loin = r"""
     ### Pour aller plus loin (si vous avez terminé)
 
     - Identifiez dans votre futur secteur un jeu de données qui est naturellement un graphe. Quels seraient les
@@ -1540,7 +1857,69 @@ def _(mo):
     - Entraînez un GCN sur la tâche de recommandation elle-même : les embeddings $Z$ en sortie doivent donner un
       produit scalaire $z_i \cdot z_j$ élevé pour les nœuds reliés et faible pour les autres (entropie croisée
       binaire sur la matrice d'adjacence). Fait-il mieux que la propagation sans apprentissage ?
-    """)
+    """
+    _vide = r"""
+    | Rubrique | Classer des articles avec 140 étiquettes | Recommander des citations |
+    |---|---|---|
+    | Baselines classiques et leurs scores | ... | ... |
+    | Méthode retenue et pourquoi | ... | ... |
+    | Score obtenu | ... | ... |
+    | Le deep learning est-il justifié ? | ... | ... |
+    | Limite principale pour un graphe industriel (millions de nœuds, nouveaux nœuds chaque jour) | ... | ... |
+    """
+    if modeles_s4 is None or reco_s5 is None:
+        _sortie = mo.vstack([mo.md(_vide), mo.callout(mo.md(
+            "Ma fiche se remplit quand ma comparaison sur dix graines et ma recommandation ont tourné, ou que leurs "
+            "résultats sont sauvés."), kind="warn"), mo.md(_plus_loin)])
+    else:
+        _c, _m, _r = classiques_s2, modeles_s4, reco_s5
+        _p = lambda _x: pourcent_fr(_x)
+        _e = lambda _x: ecart_fr(_x)
+        _maj = lambda _t: _t[0].upper() + _t[1:]
+        _noms = {"LR": "la régression logistique", "LP": "la propagation d'étiquettes", "MLP": "le MLP",
+                 "GCN": "le GCN", "GAT": "le GAT"}
+        _couts = ["LR", "LP", "MLP", "GCN", "GAT"]
+
+        def _choix(fin):
+            """J'applique ma règle de choix sur la validation, à l'époque retenue ou à l'époque 200."""
+            _cle = "ok_val_fin" if fin else "ok_val"
+            _pv = {"LR": _c["lr_okv"].astype(float), "LP": _c["lp_okv"].astype(float)}
+            _pv.update({n: _m["r"][f"{n}_{_cle}"].mean(0) for n in ["MLP", "GCN", "GAT"]})
+            _tete = max(_couts, key=lambda n: _pv[n].mean())
+            _ex = [n for n in _couts if n == _tete or (lambda i: i[1] <= 0 <= i[2])(intervalle_items(_pv[n] - _pv[_tete]))]
+            return _ex[0], _pv
+
+        _retenu, _pv = _choix(False)
+        _retenu_fin, _pvf = _choix(True)
+        _classique = max(["LR", "LP"], key=lambda n: _pv[n].mean())
+        if _retenu in ("LR", "LP") or _retenu_fin != _retenu:
+            _retenu = _classique
+        _rivaux = [n for n in ["GCN", "GAT"] if n != _retenu]
+        _n = len(cora["y"])
+        _vc, _vce = _r["choix"]["prof"], _r["choix"]["enonce"]
+        _noms_r = {"popularite": "la popularité", "mots": "les mots", "adjacence": "les lignes d'adjacence",
+                   "propages": "les mots propagés deux fois", "gcn": "la couche cachée du GCN"}
+        _tr, _tre = _r["test"]["prof"], _r["test"]["enonce"]
+        _f = _r["froid"]
+        _profond = _retenu not in ("LR", "LP")
+        _egal = _profond and (lambda _i: _i[1] <= 0 <= _i[2])(intervalle_items(_pv[_retenu] - _pv[_rivaux[0]]))
+        if not (_profond and _egal and _vc["choix"] != "gcn" and _vce["choix"] == _vc["choix"]):
+            _sortie = mo.vstack([mo.md(_vide), mo.callout(mo.md(
+                "Ma règle de choix ne retient pas ici un modèle profond, à égalité avec l'autre, pour la classification, "
+                "et une méthode sans entraînement, la même dans les deux sens, pour la recommandation. Ma fiche est "
+                "écrite pour ce cas et doit être reprise."), kind="warn"), mo.md(_plus_loin)])
+        else:
+            _table = f"""
+        | Rubrique | Classer des articles avec 140 étiquettes | Recommander des citations |
+        |---|---|---|
+        | Baselines classiques et leurs scores | Régression logistique sur les mots {_p(_c["lr_test"])}, propagation d'étiquettes {_p(_c["lp_test"])} sur le test. Planchers de {nombre_fr(100 * _c["uniforme"], 0)} % au hasard uniforme et de {_p(_c["plancher"])} en répondant toujours {_c["classe_maj"]} | Mots {_p(_tr["mots"])}, lignes d'adjacence {_p(_tr["adjacence"])}. Popularité {_p(_tr["popularite"])} dans le sens de la cellule de base et {_p(_tre["popularite"])} dans celui de l'énoncé. Hasard {nombre_fr(100 * _r["hasard"], 2)} % |
+        | Méthode retenue et pourquoi | {_maj(_noms[_retenu])}, choisi sur la validation. Il dépasse {_noms[_classique]} de {_e(intervalle_items(_pv[_retenu] - _pv[_classique]))} points à l'époque retenue et de {_e(intervalle_items(_pvf[_retenu] - _pvf[_classique]))} à l'époque 200. Son écart avec {_noms[_rivaux[0]]} vaut {_e(intervalle_items(_pv[_retenu] - _pv[_rivaux[0]]))} points, donc les deux font jeu égal, et {_noms[_rivaux[0]]} s'entraîne {nombre_fr(_m[_rivaux[0]]["duree"] / _m[_retenu]["duree"], 1)} fois plus longtemps | {_maj(_noms_r[_vc["choix"]])}, choisis sur mes 500 citations de validation. Ils y retrouvent {_p(_vc["val"][_vc["choix"]])}, contre {_p(_vc["val"][_vc["second"]])} pour {_noms_r[_vc["second"]]}. L'écart vaut {_e(_vc["choix-second"])} points. Le choix est le même dans le sens de l'énoncé. Aucun entraînement |
+        | Score obtenu | {_p(_m[_retenu]["noeuds"])} sur le test, en moyenne sur dix graines | {_p(_tr[_vc["choix"]])} sur les 500 citations de base, {_p(_tre[_vc["choix"]])} dans le sens de l'énoncé |
+        | Le deep learning est-il justifié ? | Oui. Sur la validation, {_noms[_retenu]} dépasse {_noms[_classique]} de {_e(intervalle_items(_pv[_retenu] - _pv[_classique]))} points à l'époque retenue. À l'époque 200, l'écart vaut {_e(intervalle_items(_pvf[_retenu] - _pvf[_classique]))} points. Son entraînement médian dure {nombre_fr(_m[_retenu]["duree"], 1)} s sur le processeur {_m["processeur"]} de mon Mac, avec {_m["threads"]} threads, sans autre calcul en cours | Non. Sur la validation, la couche cachée du GCN retrouve {_p(_vc["val"]["gcn"])}. {_maj(_noms_r[_vc["choix"]])} font mieux de {_e(_vc["choix-gcn"])} points, sans aucun entraînement |
+        | Limite principale pour un graphe industriel (millions de nœuds, nouveaux nœuds chaque jour) | La matrice d'adjacence dense occupe {nombre_fr(_n ** 2 * 4 / 1e6, 1)} Mo pour Cora et {nombre_fr(1e6 ** 2 * 4 / 1e12, 0)} To pour un million d'articles. Le modèle apprend sur le graphe entier, donc un nouvel article demande un nouvel entraînement. Il faut des matrices creuses et un tirage d'un petit nombre de voisins par nœud | Un nouvel article sert bien de requête, avec {_p(_f["requete"]["propages"])} de citations retrouvées par la propagation. Comme cible, il se retrouve par ses mots, {_p(_f["cible"]["mots"])}, et mal par la propagation, {_p(_f["cible"]["propages"])}. Ces trois intervalles portent sur les cinq tirages seuls. La propagation doit aussi être recalculée quand les citations arrivent |
+        """
+            _sortie = mo.vstack([mo.md(_table), mo.md(_plus_loin)])
+    _sortie
     return
 
 
