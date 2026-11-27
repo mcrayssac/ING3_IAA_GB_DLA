@@ -222,13 +222,267 @@ def _(cora, mo, torch, tp):
     return (resultats_classiques,)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def nombre_fr(valeur, decimales=2):
+        """Je renvoie le nombre écrit à la française, avec une virgule et le nombre de décimales demandé."""
+        return f"{valeur:.{decimales}f}".replace(".", ",").replace("-", "−")
+    return (nombre_fr,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def entier_fr(valeur):
+        """Je renvoie l'entier avec une espace fine entre les milliers."""
+        return f"{int(valeur):,}".replace(",", " ")
+    return (entier_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def pourcent_fr(triplet, decimales=1):
+        """Je renvoie une proportion et son intervalle en pour cent, à partir du triplet (valeur, bas, haut)."""
+        valeur, bas, haut = (100 * x for x in triplet)
+        return f"{nombre_fr(valeur, decimales)} % ({nombre_fr(bas, decimales)} à {nombre_fr(haut, decimales)})"
+    return (pourcent_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def ecart_fr(triplet, decimales=1, echelle=100):
+        """Je renvoie un écart signé et son intervalle, en points de pourcentage par défaut, à partir du triplet
+        (valeur, bas, haut)."""
+        def signe(x):
+            return ("+" if x >= 0 else "") + nombre_fr(echelle * x, decimales)
+
+        valeur, bas, haut = triplet
+        return f"{signe(valeur)} ({signe(bas)} à {signe(haut)})"
+    return (ecart_fr,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def intervalle_exact(k, n):
+        """Je renvoie la proportion de k succès sur n et son intervalle exact de Clopper-Pearson à 95 %, sous la forme
+        du triplet (valeur, bas, haut)."""
+        from scipy.stats import beta
+
+        k, n = int(k), int(n)
+        bas = 0.0 if k == 0 else float(beta.ppf(0.025, k, n - k + 1))
+        haut = 1.0 if k == n else float(beta.ppf(0.975, k + 1, n - k))
+        return k / n, bas, haut
+    return (intervalle_exact,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def intervalle_items(valeurs):
+        """Je tire 2 000 fois les éléments avec remise (des articles ou des citations), avec un générateur neuf de
+        graine 0, et je renvoie la moyenne avec ses percentiles 2,5 et 97,5. Chaque valeur vaut 0 ou 1 pour une méthode
+        sans graine, la part des graines justes pour un modèle entraîné, ou une différence de ces valeurs."""
+        valeurs = np.asarray(valeurs, dtype=float)
+        n = len(valeurs)
+        moyennes = valeurs[np.random.default_rng(0).integers(0, n, (2000, n))].mean(1)
+        return float(valeurs.mean()), float(np.percentile(moyennes, 2.5)), float(np.percentile(moyennes, 97.5))
+    return (intervalle_items,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def intervalle_graines(valeurs):
+        """Je renvoie la moyenne de valeurs obtenues une par graine et son intervalle de Student à 95 %. Cet intervalle
+        ne couvre que la variation due aux graines."""
+        from scipy.stats import t
+
+        valeurs = np.asarray(valeurs, dtype=float)
+        marge = float(t.ppf(0.975, len(valeurs) - 1) * valeurs.std(ddof=1) / np.sqrt(len(valeurs)))
+        return float(valeurs.mean()), float(valeurs.mean()) - marge, float(valeurs.mean()) + marge
+    return (intervalle_graines,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def regression_mots(X, y, train):
+        """Je refais la régression logistique de base sur les mots (C = 100) et je renvoie sa prédiction pour tous
+        les articles."""
+        from sklearn.linear_model import LogisticRegression as _Regression
+
+        return _Regression(max_iter=2000, C=100).fit(X[train], y[train]).predict(X)
+    return (regression_mots,)
+
+
+@app.cell(hide_code=True)
+def _(torch):
+    def propager_etiquettes(A, y, train, iterations=30):
+        """Je refais la propagation d'étiquettes de base, 30 passes avec les étiquettes connues fixées, et je renvoie
+        les scores des 7 thèmes pour tous les articles."""
+        a = A + torch.eye(len(y))
+        p = a / a.sum(dim=1, keepdim=True)
+        depart = torch.zeros(len(y), 7)
+        depart[train, y[train]] = 1
+        scores = depart.clone()
+        for _ in range(iterations):
+            scores = p @ scores
+            scores[train] = depart[train]
+        return scores
+    return (propager_etiquettes,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(
+    cora,
+    intervalle_exact,
+    intervalle_graines,
+    intervalle_items,
+    mo,
+    np,
+    propager_etiquettes,
+    regression_mots,
+    torch,
+    tp,
+):
+    # Je mesure ce que la cellule de base ne montre pas sur les deux baselines
+    from scipy.sparse import csr_matrix as _csr
+    from scipy.sparse.csgraph import connected_components as _composantes
+
+    def _decoupage(y, graine, k):
+        """Je refais le tirage de tp.charger_cora, avec k étiquettes par thème au lieu de 20."""
+        _rng = np.random.default_rng(graine)
+        _train = np.concatenate([_rng.choice(np.flatnonzero(y == c), k, replace=False) for c in range(7)])
+        _reste = _rng.permutation(np.setdiff1d(np.arange(len(y)), _train))
+        return _train, _reste[:500], _reste[500:1500]
+
+    _X, _y, _A = cora["X"].numpy(), cora["y"].numpy(), cora["A"]
+    _tr, _va, _te = cora["train"].numpy(), cora["val"].numpy(), cora["test"].numpy()
+    _pred_lr = regression_mots(_X, _y, _tr)
+    _pred_lp = propager_etiquettes(_A, cora["y"], cora["train"]).argmax(1).numpy()
+    _lr_ok, _lp_ok = _pred_lr[_te] == _y[_te], _pred_lp[_te] == _y[_te]
+    _s = {"lr_test": intervalle_exact(_lr_ok.sum(), 1000), "lp_test": intervalle_exact(_lp_ok.sum(), 1000),
+          "identique": round(float(_lr_ok.mean()), 3) == 0.592 and round(float(_lp_ok.mean()), 3) == 0.729}
+    _ar = cora["aretes"]
+    _meme = _y[_ar[:, 0]] == _y[_ar[:, 1]]
+    _iu, _ju = np.nonzero(np.triu(_A.numpy(), 1))
+    _meme_u = _y[_iu] == _y[_ju]
+    _etiq = np.zeros(len(_y), bool)
+    _etiq[np.concatenate([_tr, _va])] = True
+    _m = _etiq[_iu] & _etiq[_ju]
+    _s.update(meme_lignes=intervalle_exact(_meme.sum(), len(_meme)),
+              meme_etiquetes=intervalle_exact(_meme_u[_m].sum(), _m.sum()), etiquetes_n=int(_m.sum()))
+    _cmaj = int(np.bincount(_y[_va], minlength=7).argmax())
+    _maj_ok = _y[_te] == _cmaj
+    _s.update(uniforme=1 / 7, classe_maj=tp.CORA_CLASSES[_cmaj], cmaj=_cmaj,
+              plancher=intervalle_exact(_maj_ok.sum(), 1000), lr_moins_maj=intervalle_items(_lr_ok.astype(float) - _maj_ok))
+    _ncomp, _lab = _composantes(_csr(_A.numpy()), directed=False)
+    _comp_train = np.zeros(_ncomp, bool)
+    _comp_train[_lab[_tr]] = True
+    _inj = ~_comp_train[_lab]
+    _inj_te = _inj[_te]
+    _s.update(injoignables=int(_inj.sum()),
+              injoignables_test=int(_inj_te.sum()), classes_injoignables=sorted(set(_pred_lp[_inj].tolist())),
+              lp_inj=intervalle_exact(_lp_ok[_inj_te].sum(), _inj_te.sum()),
+              lp_joi=intervalle_exact(_lp_ok[~_inj_te].sum(), (~_inj_te).sum()),
+              lr_inj=intervalle_exact(_lr_ok[_inj_te].sum(), _inj_te.sum()),
+              lr_joi=intervalle_exact(_lr_ok[~_inj_te].sum(), (~_inj_te).sum()))
+    _seul_lr = _lr_ok & ~_lp_ok
+    _s.update(lp_moins_lr=intervalle_items(_lp_ok.astype(float) - _lr_ok), lr_seul=int(_seul_lr.sum()),
+              lr_seul_inj=int((_seul_lr & _inj_te).sum()))
+    _lr_okv, _lp_okv = _pred_lr[_va] == _y[_va], _pred_lp[_va] == _y[_va]
+    _s["budgets"] = {}
+    for _k in [5, 20, 50, 100]:
+        _lrs, _lps = [], []
+        for _g in range(10):
+            _trk, _vak, _tek = _decoupage(_y, _g, _k)
+            _lrs.append(float((regression_mots(_X, _y, _trk)[_tek] == _y[_tek]).mean()))
+            _lps.append(float((propager_etiquettes(_A, cora["y"], torch.tensor(_trk)).argmax(1).numpy()[_tek] == _y[_tek]).mean()))
+        _lrs, _lps = np.array(_lrs), np.array(_lps)
+        _s["budgets"][_k] = {"ecart": intervalle_graines(_lps - _lrs), "lp_devant": int((_lps > _lrs).sum())}
+    _s.update(lr_ok=_lr_ok, lp_ok=_lp_ok, lr_okv=_lr_okv, lp_okv=_lp_okv)
+    classiques_s2 = _s
+    _sortie = mo.md(f"Mes mesures des deux baselines sont prêtes. {classiques_s2['injoignables']} articles n'ont aucun "
+                    f"chemin vers une étiquette d'entraînement, et la classe la plus fréquente de la validation est "
+                    f"{classiques_s2['classe_maj']}.")
+    if not classiques_s2["identique"]:
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md("Mes deux baselines ne redonnent pas les accuracies du tableau de "
+                                                       "base, 0,592 et 0,729."), kind="warn")])
+    _sortie
+    return (classiques_s2,)
+
+
+@app.cell(hide_code=True)
+def _(classiques_s2, mo, np, plt):
+    # Je trace l'avance des liens sur les mots selon le nombre d'étiquettes
+    mo.stop(classiques_s2 is None)
+    _k = sorted(classiques_s2["budgets"])
+    _e = np.array([classiques_s2["budgets"][k]["ecart"] for k in _k]) * 100
+    _fig, _ax = plt.subplots(figsize=(5.5, 3))
+    _ax.errorbar(_k, _e[:, 0], yerr=[_e[:, 0] - _e[:, 1], _e[:, 2] - _e[:, 0]], marker="o", capsize=4, color="#1f77b4")
+    _ax.axhline(0, color="#888888", lw=0.8)
+    _ax.set_xscale("log")
+    _ax.set_xticks(_k, [str(k) for k in _k])
+    _ax.set_xlabel("étiquettes d'entraînement par thème")
+    _ax.set_ylabel("propagation − régression (points)")
+    _ax.set_title("L'avance des liens sur les mots selon le nombre d'étiquettes", fontsize=9)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md("Écart moyen sur dix tirages du découpage, avec son intervalle à 95 % sur les graines "
+                           "seules. Le point à 20 étiquettes correspond au TD.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(classiques_s2, cora, ecart_fr, entier_fr, mo, nombre_fr, pourcent_fr, tp):
+    # J'insère dans ma réponse les chiffres de mes mesures des deux baselines
+    _question = r"""
     **Votre réponse :** laquelle des deux informations est la plus utile ici, le contenu ou les liens ?
     Reliez-le au pourcentage de citations entre articles du même thème affiché plus haut.
+    """
+    _c = classiques_s2
+    _b = _c["budgets"]
+    _p = lambda _t: pourcent_fr(_t)
+    _etiquetes = len(cora["train"]) + len(cora["val"])
+    mo.md(_question + f"""
+    Les liens sont plus utiles ici. La propagation d'étiquettes retrouve le thème de {_p(_c["lp_test"])} des articles
+    de test. La régression logistique sur les mots en retrouve {_p(_c["lr_test"])}. Sur les mêmes articles, les liens
+    gagnent {ecart_fr(_c["lp_moins_lr"])} points. Sur dix tirages du découpage, ils gagnent
+    {ecart_fr(_b[20]["ecart"])} points en moyenne, un intervalle sur les graines seules.
 
-    ...
+    Ce résultat suit la part de citations dans le même thème. Parmi les citations, {_p(_c["meme_lignes"])} relient
+    deux articles du même thème. Le thème d'un voisin est donc un bon indice du thème d'un article. Ce chiffre utilise
+    pourtant le thème de tous les articles, test compris, que personne ne connaît avant le test. Avec les seules
+    {entier_fr(_etiquetes)} étiquettes d'entraînement et de validation, la même part vaut {_p(_c["meme_etiquetes"])},
+    sur {entier_fr(_c["etiquetes_n"])} liens.
+
+    Le hasard affiché, {nombre_fr(100 * _c["uniforme"], 0)} %, correspond à un tirage uniforme parmi les 7 thèmes.
+    C'est le bon plancher pour un modèle qui ne voit que les étiquettes d'entraînement, car elles sont équilibrées. La
+    validation montre pourtant que {_c["classe_maj"]} est le thème le plus fréquent. Répondre toujours
+    {_c["classe_maj"]} donne {_p(_c["plancher"])} sur le test. Les mots dépassent ce plancher de
+    {ecart_fr(_c["lr_moins_maj"])} points.
+
+    Les liens échouent là où aucune étiquette n'arrive. Au total, {entier_fr(_c["injoignables"])} articles, dont
+    {_c["injoignables_test"]} du test, n'ont aucun chemin vers un article d'entraînement. La propagation leur donne à
+    tous le même thème, {", ".join(tp.CORA_CLASSES[i] for i in _c["classes_injoignables"])}. Elle n'en classe bien que
+    {_p(_c["lp_inj"])}, contre {_p(_c["lp_joi"])} pour les autres. Les mots en classent bien {_p(_c["lr_inj"])}, et
+    {_c["lr_seul_inj"]} des {_c["lr_seul"]} articles de test que seuls les mots trouvent sont parmi eux.
+
+    L'avance des liens dépend du nombre d'étiquettes (deuxième graphique de cette étape). Avec 5 étiquettes par thème, elle vaut
+    {ecart_fr(_b[5]["ecart"])} points. Avec 100, elle tombe à {ecart_fr(_b[100]["ecart"])} points, deux intervalles
+    sur les graines seules. Sur les {10 * len(_b)} tirages, tous budgets confondus, les liens gagnent
+    {sum(v["lp_devant"] for v in _b.values())} fois. Ma réponse vaut donc pour ce TD, avec très peu d'étiquettes.
     """)
     return
 
@@ -261,8 +515,9 @@ def _(mo):
 def _(torch):
     def normaliser_adjacence(A):
         """A : (N, N) à valeurs 0/1. Renvoie D^(-1/2) (A + I) D^(-1/2), sans modifier A."""
-        # TODO 1
-        raise NotImplementedError("À compléter")
+        A_tilde = A + torch.eye(len(A), dtype=A.dtype)
+        inv_racine = A_tilde.sum(1).rsqrt()
+        return inv_racine[:, None] * A_tilde * inv_racine[None, :]
     return (normaliser_adjacence,)
 
 
@@ -293,8 +548,7 @@ def _(nn):
 
         def forward(self, x, A_norm):  # x : (N, entree), A_norm : (N, N)
             """Chaque nœud transforme ses caractéristiques, puis agrège celles de ses voisins."""
-            # TODO 2
-            raise NotImplementedError("À compléter")
+            return A_norm @ self.lineaire(x)
     return (CoucheGCN,)
 
 
