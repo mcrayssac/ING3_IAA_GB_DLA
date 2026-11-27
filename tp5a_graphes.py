@@ -710,6 +710,557 @@ def _(A_norm, GCN, bouton_profondeur, cora, mo, np, plt, tp):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(torch):
+    def entrainer_suivi(modele, X, A_norm, y, train, val, test, epoques=200, lr=0.01, graine=0, decroissance=5e-4,
+                        initialiser=None):
+        """Je refais ligne à ligne l'entraînement de base (même graine, même remise à zéro, même optimiseur, même règle
+        de la meilleure époque de validation). J'ajoute à cette boucle le réglage de la décroissance des poids et une fonction
+        d'initialisation appelée juste après la remise à zéro. Je renvoie un dictionnaire avec l'accuracy de test et de
+        validation à l'époque retenue et à la dernière époque, l'époque retenue, les nœuds justes de test et de
+        validation, la prédiction à l'époque retenue, l'accuracy d'entraînement finale et la durée."""
+        import time as _time
+
+        torch.manual_seed(graine)
+        for couche in modele.modules():
+            if hasattr(couche, "reset_parameters"):
+                couche.reset_parameters()
+        if initialiser is not None:
+            initialiser(modele)
+        opt = torch.optim.Adam(modele.parameters(), lr=lr, weight_decay=decroissance)
+        meilleur_val, test_retenu, debut, r = -1.0, 0.0, _time.perf_counter(), {}
+        for epoque in range(epoques):
+            modele.train()
+            opt.zero_grad()
+            torch.nn.functional.cross_entropy(modele(X, A_norm)[train], y[train]).backward()
+            opt.step()
+            modele.eval()
+            with torch.no_grad():
+                pred = modele(X, A_norm).argmax(dim=1)
+            acc_val = (pred[val] == y[val]).float().mean().item()
+            if acc_val >= meilleur_val:
+                meilleur_val, test_retenu = acc_val, (pred[test] == y[test]).float().mean().item()
+                r.update(epoque=epoque + 1, ok_test=(pred[test] == y[test]).numpy(), ok_val=(pred[val] == y[val]).numpy(),
+                         pred=pred.numpy().copy())
+        r.update(test=test_retenu, val=meilleur_val, duree=_time.perf_counter() - debut, val_fin=acc_val,
+                 test_fin=(pred[test] == y[test]).float().mean().item(), ok_val_fin=(pred[val] == y[val]).numpy(),
+                 train_fin=(pred[train] == y[train]).float().mean().item())
+        return r
+    return (entrainer_suivi,)
+
+
+@app.cell(hide_code=True)
+def _(torch):
+    def attention_gat(gat, X, A_norm):
+        """Je recalcule, en mode évaluation et sans dropout, les poids d'attention des deux couches d'un GAT entraîné,
+        avec les calculs de tp.CoucheGAT. Je renvoie la source et la cible de chaque arête (boucles comprises) et, pour
+        chaque couche, un tableau (arêtes, têtes) de poids."""
+        source, cible = torch.nonzero(A_norm, as_tuple=True)
+        gat.eval()
+        poids = []
+        with torch.no_grad():
+            for couche, x in [(gat.c1, X), (gat.c2, torch.nn.functional.elu(gat.c1(X, A_norm)))]:
+                h = couche.w(x).view(-1, couche.tetes, couche.sortie)
+                score = torch.nn.functional.leaky_relu(
+                    (h * couche.a_source).sum(-1)[source] + (h * couche.a_cible).sum(-1)[cible], 0.2)
+                maxi = torch.full((x.shape[0], couche.tetes), -1e9).scatter_reduce(
+                    0, cible[:, None].expand(-1, couche.tetes), score, "amax")
+                expo = torch.exp(score - maxi[cible])
+                somme = torch.zeros(x.shape[0], couche.tetes).index_add_(0, cible, expo)
+                poids.append((expo / somme[cible]).numpy().astype("float64"))
+        return source.numpy(), cible.numpy(), poids
+    return (attention_gat,)
+
+
+@app.cell(hide_code=True)
+def _(GCN, torch):
+    class GCNResiduel(GCN):
+        """Je reprends le GCN de base, et chaque couche cachée de la deuxième à l'avant-dernière ajoute son entrée à sa
+        sortie."""
+
+        def forward(self, x, A_norm, renvoyer_cache=False):
+            n = len(self.couches)
+            for i, couche in enumerate(self.couches):
+                if 0 < i < n - 1:
+                    x = x + torch.relu(couche(self.dropout(x), A_norm))
+                else:
+                    x = couche(self.dropout(x), A_norm)
+                    if i < n - 1:
+                        x = torch.relu(x)
+                if i < n - 1:
+                    cache = x
+            return (x, cache) if renvoyer_cache else x
+    return (GCNResiduel,)
+
+
+@app.cell(hide_code=True)
+def _(CoucheGCN, nn):
+    def initialiser_kaiming(modele):
+        """Je donne à chaque couche GCN des poids de Kaiming adaptés à ReLU et un biais nul."""
+        for m in modele.modules():
+            if isinstance(m, CoucheGCN):
+                nn.init.kaiming_normal_(m.lineaire.weight, nonlinearity="relu")
+                nn.init.zeros_(m.lineaire.bias)
+    return (initialiser_kaiming,)
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def part_themes(H, y):
+        """Je renvoie la part de la variance des lignes de H, autour de leur moyenne, qui sépare les 7 thèmes. Elle
+        vaut 0 quand les thèmes ont tous la même moyenne, et 1 quand chaque article est égal à la moyenne de son
+        thème."""
+        H = np.asarray(H, dtype=np.float64)
+        Hc = H - H.mean(0)
+        total = (Hc ** 2).sum()
+        moyennes = np.stack([Hc[y == c].mean(0) for c in range(7)])
+        return float((np.bincount(y, minlength=7)[:, None] * moyennes ** 2).sum() / max(total, 1e-30))
+    return (part_themes,)
+
+
+@app.cell(hide_code=True)
+def _(part_themes, torch):
+    def parts_couches(modele, X, A_norm, y):
+        """Je renvoie, pour chaque couche cachée d'un GCN en mode évaluation, la part de sa variance qui sépare les
+        thèmes, après le ReLU."""
+        modele.eval()
+        valeurs, x = [], X
+        with torch.no_grad():
+            for couche in modele.couches[:-1]:
+                x = torch.relu(couche(x, A_norm))
+                valeurs.append(part_themes(x.numpy(), y))
+        return valeurs
+    return (parts_couches,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def propager_k(A_norm, X, k):
+        """Je renvoie les mots propagés k fois par la matrice d'adjacence normalisée."""
+        for _ in range(k):
+            X = A_norm @ X
+        return X
+    return (propager_k,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_modeles_s4 = mo.ui.run_button(label="Entraîner MLP, GCN et GAT sur dix graines (environ 3 minutes)")
+    bouton_modeles_s4
+    return (bouton_modeles_s4,)
+
+
+@app.cell(hide_code=True)
+def _(
+    GAT,
+    GCN,
+    MLP,
+    attention_gat,
+    bouton_modeles_s4,
+    classiques_s2,
+    cora,
+    entrainer_suivi,
+    intervalle_graines,
+    intervalle_items,
+    mo,
+    normaliser_adjacence,
+    np,
+    ok_todo1,
+    ok_todo2,
+    torch,
+    tp,
+):
+    # J'entraîne les trois modèles sur dix graines et je mesure l'attention du GAT
+    _noms = ["MLP", "GCN", "GAT"]
+    _A_norm = normaliser_adjacence(cora["A"])
+    _y = cora["y"].numpy()
+    _deg = cora["A"].sum(1).numpy()
+    _src, _cib = [t.numpy() for t in torch.nonzero(_A_norm, as_tuple=True)]
+    _cibles = _deg >= 2
+    _n_in = np.bincount(_cib, minlength=len(_y))
+    _hors = _src != _cib
+    _meme = (_y[_src] == _y[_cib]).astype(float)
+
+    def _part_meme(w):
+        """Je renvoie, pour chaque article de degré au moins 2, la part du poids de ses voisins donnée au même thème."""
+        _num = np.bincount(_cib[_hors], (w * _meme)[_hors], minlength=len(_y))
+        _den = np.bincount(_cib[_hors], w[_hors], minlength=len(_y))
+        return _num[_cibles] / _den[_cibles]
+
+    def _calculer():
+        """J'entraîne les trois modèles et je renvoie les tableaux à sauver."""
+        import platform as _pf
+        import subprocess as _sp
+
+        _r = {}
+        _att = {"ent": [], "pic": [], "meme": [], "noeuds1": [], "noeuds2": []}
+        for _nom in mo.status.progress_bar(_noms, title="Trois modèles sur dix graines"):
+            _classe = {"MLP": MLP, "GCN": GCN, "GAT": GAT}[_nom]
+            _runs = []
+            for _g in range(10):
+                _m = _classe()
+                _runs.append(entrainer_suivi(_m, cora["X"], _A_norm, cora["y"], cora["train"], cora["val"],
+                                             cora["test"], graine=_g))
+                if _nom == "GAT":
+                    _, _, _poids = attention_gat(_m, cora["X"], _A_norm)
+                    _e, _p, _s = [], [], []
+                    for _c, _w in enumerate(_poids, 1):
+                        _ent = np.zeros((len(_y), _w.shape[1]))
+                        np.add.at(_ent, _cib, -_w * np.log(np.maximum(_w, 1e-30)))
+                        _max = np.zeros((len(_y), _w.shape[1]))
+                        np.maximum.at(_max, _cib, _w)
+                        _e.append((_ent[_cibles] / np.log(_n_in[_cibles])[:, None]).mean())
+                        _p.append((_max[_cibles] > 2 / _n_in[_cibles][:, None]).mean())
+                        _parts = np.mean([_part_meme(_w[:, t]) for t in range(_w.shape[1])], axis=0)
+                        _s.append(_parts.mean())
+                        _att[f"noeuds{_c}"].append(_parts)
+                    _att["ent"].append(_e)
+                    _att["pic"].append(_p)
+                    _att["meme"].append(_s)
+            for _cle in ["test", "duree", "train_fin"]:
+                _r[f"{_nom}_{_cle}"] = np.array([x[_cle] for x in _runs])
+            for _cle in ["ok_test", "ok_val", "ok_val_fin"]:
+                _r[f"{_nom}_{_cle}"] = np.array([x[_cle] for x in _runs]).astype(np.uint8)
+        _r.update(att_ent=np.array(_att["ent"]), att_pic=np.array(_att["pic"]), att_meme=np.array(_att["meme"]),
+                  att_noeuds1=np.mean(_att["noeuds1"], axis=0), att_noeuds2=np.mean(_att["noeuds2"], axis=0))
+        _base = tp.charger_cache("tp5_comparaison")
+        _r["verif"] = np.array([[round(1000 * (_r[f"{n}_test"][g] - _base[f"acc_{n}"][g])) if _base is not None
+                                 else np.nan for g in range(3)] for n in _noms], dtype=float)
+        _r["threads"] = np.array(torch.get_num_threads())
+        try:
+            _proc = _sp.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+        except Exception:
+            _proc = _pf.processor()
+        _r["processeur"] = np.array(_proc)
+        return _r
+
+    def _resumer(r):
+        """Je calcule, à partir des tableaux sauvés, les valeurs que citent mes réponses."""
+        _p = {n: r[f"{n}_ok_test"].mean(0) for n in _noms}
+        _pv = {n: r[f"{n}_ok_val"].mean(0) for n in _noms}
+        _p["LR"], _p["LP"] = classiques_s2["lr_ok"].astype(float), classiques_s2["lp_ok"].astype(float)
+        _pv["LR"] = classiques_s2["lr_okv"].astype(float)
+        _s = {"r": r, "p": _p, "threads": int(r["threads"]), "processeur": str(r["processeur"]),
+              "verif": r["verif"]}
+        for n in _noms:
+            _a = r[f"{n}_test"]
+            _s[n] = {"moyenne": float(_a.mean()), "etendue": (_a.min(), _a.max()),
+                     "noeuds": intervalle_items(_p[n]), "duree": float(np.median(r[f"{n}_duree"])),
+                     "base3": (float(_a[:3].min()), float(_a[:3].max()))}
+        for a, b in [("GCN", "GAT"), ("GCN", "LR"), ("GCN", "LP"), ("MLP", "LR")]:
+            _s[f"{a}-{b}"] = intervalle_items(_p[a] - _p[b])
+        _s["val MLP-LR"] = intervalle_items(_pv["MLP"] - _pv["LR"])
+        _ecart = r["GCN_test"] - r["GAT_test"]
+        _s["GCN gagne"] = int((_ecart > 0).sum())
+        _s["ratio durée"] = _s["GAT"]["duree"] / _s["GCN"]["duree"]
+        _dt = _deg + 1
+        _gcn_w, _uni = _part_meme(1 / np.sqrt(_dt[_src] * _dt[_cib])), _part_meme(np.ones(len(_src)))
+        _s["attention"] = {"ent": [intervalle_graines(r["att_ent"][:, c]) for c in range(2)],
+                           "pic": [intervalle_graines(r["att_pic"][:, c]) for c in range(2)],
+                           "meme": [float(r["att_meme"][:, c].mean()) for c in range(2)], "cibles": int(_cibles.sum()),
+                           "gcn-att": [intervalle_items(_gcn_w - r[f"att_noeuds{c}"]) for c in (1, 2)],
+                           "uni-att": [intervalle_items(_uni - r[f"att_noeuds{c}"]) for c in (1, 2)]}
+        return _s
+
+    _sauve = tp.charger_cache("tp5a_modeles_s4")
+    if not (ok_todo1 and ok_todo2):
+        modeles_s4 = None
+        _sortie = mo.callout(mo.md("Ma comparaison attend que les TODO 1 et 2 soient réussis."), kind="warn")
+    elif tp.lance(bouton_modeles_s4):
+        _brut = _calculer()
+        tp.sauver_cache("tp5a_modeles_s4", **_brut)
+        modeles_s4 = _resumer(_brut)
+        _sortie = mo.md("Mes dix graines par modèle sont entraînées et sauvées.")
+    elif _sauve is not None:
+        modeles_s4 = _resumer(_sauve)
+        _sortie = mo.md("Mes dix graines par modèle sont rechargées depuis leur sauvegarde.")
+    else:
+        modeles_s4 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour lancer ma comparaison sur dix graines.")
+    if modeles_s4 is not None and np.isnan(modeles_s4["verif"]).any():
+        _sortie = mo.vstack([_sortie, mo.md("Ma vérification contre l'entraînement de base n'a pas tourné, car le "
+                                            "cache de base de la comparaison manquait au moment du calcul.")])
+    elif modeles_s4 is not None and np.abs(modeles_s4["verif"]).max() > 0:
+        _hors_tolerance = np.abs(modeles_s4["verif"][:2]).max() > 0 or np.abs(modeles_s4["verif"][2]).max() > 3
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md(
+            f"Ma boucle diffère de celle de base sur les graines 0 à 2, de {int(np.abs(modeles_s4['verif']).max())} "
+            "nœud(s) de test au plus."), kind="warn" if _hors_tolerance else "info")])
+    _sortie
+    return (modeles_s4,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_bruit_s4 = mo.ui.run_button(label="Entraîner les trois modèles sur un graphe bruité (environ 2 minutes)")
+    bouton_bruit_s4
+    return (bouton_bruit_s4,)
+
+
+@app.cell(hide_code=True)
+def _(
+    GAT,
+    GCN,
+    MLP,
+    bouton_bruit_s4,
+    cora,
+    entrainer_suivi,
+    intervalle_items,
+    mo,
+    modeles_s4,
+    normaliser_adjacence,
+    np,
+    ok_todo1,
+    ok_todo2,
+    torch,
+    tp,
+):
+    # J'ajoute des liens entre thèmes jusqu'à 40 % seulement de liens dans le même thème
+    def _calculer():
+        """Je construis le graphe bruité, j'entraîne les trois modèles sur ce graphe et je renvoie les tableaux à
+        sauver."""
+        _y = cora["y"].numpy()
+        _n = len(_y)
+        _A = cora["A"].numpy().copy()
+        _iu, _ju = np.nonzero(np.triu(_A, 1))
+        _meme, _total = int((_y[_iu] == _y[_ju]).sum()), len(_iu)
+        _rng = np.random.default_rng(1234)
+        _ajout = 0
+        while _meme / _total > 0.40:
+            _i, _j = _rng.integers(0, _n, 2)
+            if _i == _j or _y[_i] == _y[_j] or _A[_i, _j]:
+                continue
+            _A[_i, _j] = _A[_j, _i] = 1
+            _total += 1
+            _ajout += 1
+        _iu, _ju = np.nonzero(np.triu(_A, 1))
+        _A_norm = normaliser_adjacence(torch.tensor(_A))
+        _r = {"ajoutees": np.array(_ajout), "part": np.array((_y[_iu] == _y[_ju]).mean())}
+        for _nom in mo.status.progress_bar(["MLP", "GCN", "GAT"], title="Le graphe bruité, dix graines"):
+            _classe = {"MLP": MLP, "GCN": GCN, "GAT": GAT}[_nom]
+            _runs = [entrainer_suivi(_classe(), cora["X"], _A_norm, cora["y"], cora["train"], cora["val"],
+                                     cora["test"], graine=g) for g in range(10)]
+            _r[f"{_nom}_test"] = np.array([x["test"] for x in _runs])
+            _r[f"{_nom}_ok_test"] = np.array([x["ok_test"] for x in _runs]).astype(np.uint8)
+        return _r
+
+    def _resumer(r):
+        """Je calcule les valeurs que cite ma réponse."""
+        _p = {n: r[f"{n}_ok_test"].mean(0) for n in ["MLP", "GCN", "GAT"]}
+        _s = {"ajoutees": int(r["ajoutees"]), "part": float(r["part"])}
+        _s.update({"GAT-GCN": intervalle_items(_p["GAT"] - _p["GCN"]), "GCN-MLP": intervalle_items(_p["GCN"] - _p["MLP"]),
+                   "GAT-MLP": intervalle_items(_p["GAT"] - _p["MLP"])})
+        return _s
+
+    _sauve = tp.charger_cache("tp5a_bruit_s4")
+    if not (ok_todo1 and ok_todo2) or modeles_s4 is None:
+        bruit_s4 = None
+        _sortie = mo.md("Mon graphe bruité attend les TODO 1 et 2 et ma comparaison sur dix graines.")
+    elif tp.lance(bouton_bruit_s4):
+        _brut = _calculer()
+        tp.sauver_cache("tp5a_bruit_s4", **_brut)
+        bruit_s4 = _resumer(_brut)
+        _sortie = mo.md(f"J'ai ajouté {bruit_s4['ajoutees']} liens entre thèmes, puis entraîné les trois modèles.")
+    elif _sauve is not None:
+        bruit_s4 = _resumer(_sauve)
+        _sortie = mo.md("Mon graphe bruité est rechargé depuis sa sauvegarde.")
+    else:
+        bruit_s4 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour lancer le graphe bruité.")
+    _sortie
+    return (bruit_s4,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_profondeur_s4 = mo.ui.run_button(label="Tester la profondeur et ses variantes sur dix graines (environ 9 minutes)")
+    bouton_profondeur_s4
+    return (bouton_profondeur_s4,)
+
+
+@app.cell(hide_code=True)
+def _(
+    GCN,
+    GCNResiduel,
+    bouton_profondeur_s4,
+    classiques_s2,
+    cora,
+    entrainer_suivi,
+    initialiser_kaiming,
+    intervalle_exact,
+    intervalle_graines,
+    intervalle_items,
+    mo,
+    modeles_s4,
+    normaliser_adjacence,
+    np,
+    ok_todo1,
+    ok_todo2,
+    part_themes,
+    parts_couches,
+    propager_k,
+    torch,
+    tp,
+):
+    # Je sépare le sur-lissage de l'échec d'entraînement du réseau profond
+    _A_norm = normaliser_adjacence(cora["A"])
+    _variantes = {
+        "1": (lambda: GCN(n_couches=1), {}),
+        "4": (lambda: GCN(n_couches=4), {}),
+        "8": (lambda: GCN(n_couches=8), {}),
+        "8res": (lambda: GCNResiduel(n_couches=8), {}),
+        "8sd": (lambda: GCN(n_couches=8), {"decroissance": 0}),
+        "8kai": (lambda: GCN(n_couches=8), {"initialiser": initialiser_kaiming}),
+        "1sd": (lambda: GCN(n_couches=1), {"decroissance": 0}),
+        "1e1000": (lambda: GCN(n_couches=1), {"epoques": 1000}),
+    }
+    _ks = [0, 1, 2, 4, 8, 16, 32, 64]
+
+    def _calculer():
+        """J'entraîne les profondeurs et les variantes, je mesure les parts de variance et le modèle linéaire, et je renvoie les
+        tableaux à sauver."""
+        from sklearn import linear_model as _lineaire
+
+        _r = {}
+        for _nom in mo.status.progress_bar(list(_variantes), title="Profondeurs et variantes, dix graines"):
+            _fab, _kw = _variantes[_nom]
+            _runs = [entrainer_suivi(_fab(), cora["X"], _A_norm, cora["y"], cora["train"], cora["val"], cora["test"],
+                                     graine=g, **_kw) for g in range(10)]
+            _r[f"v{_nom}_test"] = np.array([x["test"] for x in _runs])
+            _r[f"v{_nom}_ok_test"] = np.array([x["ok_test"] for x in _runs]).astype(np.uint8)
+            _r[f"v{_nom}_train_fin"] = np.array([x["train_fin"] for x in _runs])
+            _r[f"v{_nom}_maj"] = np.array([(x["pred"] == classiques_s2["cmaj"]).mean() for x in _runs])
+        _y = cora["y"].numpy()
+        for _nc in [8, 2]:
+            _m = GCN(n_couches=_nc)
+            torch.manual_seed(0)
+            for _c in _m.modules():
+                if hasattr(_c, "reset_parameters"):
+                    _c.reset_parameters()
+            _r[f"themes{_nc}_init"] = np.array(parts_couches(_m, cora["X"], _A_norm, _y))
+            entrainer_suivi(_m, cora["X"], _A_norm, cora["y"], cora["train"], cora["val"], cora["test"], graine=0)
+            _r[f"themes{_nc}_entraine"] = np.array(parts_couches(_m, cora["X"], _A_norm, _y))
+        _tr, _va, _te = cora["train"].numpy(), cora["val"].numpy(), cora["test"].numpy()
+        _cos, _F, _k0 = [], cora["X"], 0
+        for _k in _ks:
+            _F = propager_k(_A_norm, _F, _k - _k0)
+            _k0 = _k
+            _Fn = _F.numpy()
+            if _k in (0, 2, 8):
+                _cos.append(part_themes(_Fn, _y))  # mots propagés k fois
+            _meilleur = (-1.0, None, None)
+            for _C in [0.01, 0.1, 1, 10, 100, 1000, 10000]:
+                _mod = _lineaire.LogisticRegression(max_iter=2000, C=_C).fit(_Fn[_tr], _y[_tr])
+                _acc = float((_mod.predict(_Fn[_va]) == _y[_va]).mean())
+                if _acc > _meilleur[0]:
+                    _meilleur = (_acc, _C, _mod)
+            _r[f"lin{_k}_C"], _r[f"lin{_k}_val"] = np.array(_meilleur[1]), np.array(_meilleur[0])
+            _r[f"lin{_k}_ok_test"] = (_meilleur[2].predict(_Fn[_te]) == _y[_te]).astype(np.uint8)
+        _r["themes_propages"] = np.array(_cos)
+        return _r
+
+    def _resumer(r):
+        """Je calcule les valeurs que cite ma réponse."""
+        _p = {"2": modeles_s4["p"]["GCN"]}
+        _s = {"2": {"moyenne": modeles_s4["GCN"]["moyenne"], "noeuds": modeles_s4["GCN"]["noeuds"],
+                    "etendue": modeles_s4["GCN"]["etendue"]}}
+        for n in _variantes:
+            _a = r[f"v{n}_test"]
+            _p[n] = r[f"v{n}_ok_test"].mean(0)
+            _s[n] = {"moyenne": float(_a.mean()), "noeuds": intervalle_items(_p[n]),
+                     "etendue": (_a.min(), _a.max()), "maj": float(r[f"v{n}_maj"].mean()),
+                     "train_fin": intervalle_graines(r[f"v{n}_train_fin"])}
+        for n, ref in [("1", "2"), ("4", "2"), ("8", "2"), ("8res", "8"), ("8sd", "8"), ("8kai", "8"), ("1sd", "1"),
+                       ("1e1000", "1")]:
+            _s[n]["gain"] = intervalle_items(_p[n] - _p[ref])
+        _lin = {k: r[f"lin{k}_ok_test"].astype(float) for k in _ks}
+        _s["lineaire"] = {k: intervalle_exact(_lin[k].sum(), len(_lin[k])) for k in _ks}
+        for a, b in [(2, 1), (8, 16)]:
+            _s[f"lin{a}-{b}"] = intervalle_items(_lin[a] - _lin[b])
+        _s.update(themes8_init=r["themes8_init"], themes8_entraine=r["themes8_entraine"],
+                  themes2_entraine=float(r["themes2_entraine"][0]),
+                  themes_propages=dict(zip([0, 2, 8], r["themes_propages"])))
+        return _s
+
+    _sauve = tp.charger_cache("tp5a_profondeur_s4")
+    if not (ok_todo1 and ok_todo2) or modeles_s4 is None:
+        profondeur_s4 = None
+        _sortie = mo.md("Mes profondeurs attendent les TODO 1 et 2 et ma comparaison sur dix graines.")
+    elif tp.lance(bouton_profondeur_s4):
+        _brut = _calculer()
+        tp.sauver_cache("tp5a_profondeur_s4", **_brut)
+        profondeur_s4 = _resumer(_brut)
+        _sortie = mo.md("Mes profondeurs et leurs variantes sont entraînées et sauvées.")
+    elif _sauve is not None:
+        profondeur_s4 = _resumer(_sauve)
+        _sortie = mo.md("Mes profondeurs et leurs variantes sont rechargées depuis leur sauvegarde.")
+    else:
+        profondeur_s4 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour lancer les profondeurs et leurs variantes.")
+    _sortie
+    return (profondeur_s4,)
+
+
+@app.cell(hide_code=True)
+def _(classiques_s2, mo, np, plt, profondeur_s4):
+    # Je trace la profondeur contre l'accuracy, et le modèle linéaire contre le nombre de propagations
+    mo.stop(profondeur_s4 is None, mo.md("Mon graphique de la profondeur attend mes entraînements."))
+    _fig, (_g, _d) = plt.subplots(1, 2, figsize=(10, 3.4))
+    _x = [1, 2, 4, 8]
+    _v = np.array([profondeur_s4[str(n)]["noeuds"] for n in _x]) * 100
+    _g.errorbar(_x, _v[:, 0], yerr=[_v[:, 0] - _v[:, 1], _v[:, 2] - _v[:, 0]], marker="o", capsize=4,
+                color="#1f77b4", label="GCN de base")
+    _marques = {"8res": (8 * 1.12, "s", "#2ca02c", "8 couches, connexions résiduelles"),
+                "8sd": (8 * 1.24, "^", "#ff7f0e", "8 couches, sans décroissance des poids"),
+                "8kai": (8 * 1.36, "D", "#9467bd", "8 couches, initialisation de Kaiming"),
+                "1sd": (1.12, "^", "#ff7f0e", "1 couche, sans décroissance des poids"),
+                "1e1000": (1.24, "v", "#8c564b", "1 couche, 1 000 époques")}
+    for _nom, (_xn, _mk, _coul, _lab) in _marques.items():
+        _w = np.array(profondeur_s4[_nom]["noeuds"]) * 100
+        _g.errorbar([_xn], [_w[0]], yerr=[[_w[0] - _w[1]], [_w[2] - _w[0]]], marker=_mk, color=_coul, capsize=3,
+                    ls="none", label=_lab)
+    _g.axhline(100 * classiques_s2["plancher"][0], color="#d62728", ls="--", lw=1, label="toujours Neural_Networks")
+    _g.set_xscale("log")
+    _g.set_xticks(_x, [str(n) for n in _x])
+    _g.set_xlabel("nombre de couches GCN")
+    _g.set_ylabel("accuracy test (%)")
+    _g.set_ylim(20, 90)
+    _g.legend(fontsize=6.5, loc="lower left")
+    _g.set_title("Le GCN et ses variantes selon la profondeur", fontsize=9)
+    _ks = sorted(profondeur_s4["lineaire"])
+    _l = np.array([profondeur_s4["lineaire"][k] for k in _ks]) * 100
+    _xk = [max(k, 0.5) for k in _ks]
+    _d.errorbar(_xk, _l[:, 0], yerr=[_l[:, 0] - _l[:, 1], _l[:, 2] - _l[:, 0]], marker="o", capsize=3,
+                color="#1f77b4", label="régression sur les mots propagés")
+    _d.axhline(100 * profondeur_s4["2"]["moyenne"], color="#2ca02c", ls="--", lw=1, label="GCN à 2 couches")
+    _d.set_xscale("log")
+    _d.set_xticks(_xk, [str(k) for k in _ks])
+    _d.set_xlabel("nombre de propagations k")
+    _d.set_ylabel("accuracy test (%)")
+    _d.legend(fontsize=7)
+    _d.set_title("Un modèle linéaire sur les mots propagés k fois", fontsize=9)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md("À gauche, la moyenne sur dix graines avec son intervalle à 95 % sur les articles de test. "
+                           "À droite, une régression logistique par valeur de k, avec son intervalle exact.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     **Questions**
 
     1. Que gagne-t-on à combiner le contenu et les liens, par rapport à chaque baseline de l'étape 2 ?
@@ -723,15 +1274,110 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
+@app.cell(hide_code=True)
+def _(
+    bruit_s4,
+    classiques_s2,
+    ecart_fr,
+    entier_fr,
+    mo,
+    modeles_s4,
+    nombre_fr,
+    pourcent_fr,
+    profondeur_s4,
+):
+    # J'insère dans mes réponses les chiffres de mes entraînements sur dix graines
+    _tete = r"""
     **Votre réponse :**
+    """
+    if modeles_s4 is None or bruit_s4 is None or profondeur_s4 is None:
+        _sortie = mo.vstack([mo.md(_tete + "\n    1. ...\n    2. ...\n    3. ...\n"), mo.callout(mo.md(
+            "Mes réponses s'affichent quand mes trois boutons de cette étape ont tourné, ou que leurs résultats sont "
+            "sauvés."), kind="warn")])
+    else:
+        _m, _b, _pr, _c = modeles_s4, bruit_s4, profondeur_s4, classiques_s2
+        _p = lambda _t: pourcent_fr(_t)
+        _e = lambda _t: ecart_fr(_t)
+        _att = _m["attention"]
+        _pct = lambda _x: nombre_fr(100 * _x, 1)
+        _et = lambda _n: f"de {_pct(_pr[_n]['etendue'][0])} à {_pct(_pr[_n]['etendue'][1])} %"
+        _ecart_max = max(100 * (_pr[n]["etendue"][1] - _pr[n]["etendue"][0]) for n in ["1", "2", "8"])
+        _t8 = [float(x) for x in _pr["themes8_entraine"]]
+        _t8i = [float(x) for x in _pr["themes8_init"][1:]]
+        _sortie = mo.md(_tete + f"""
+    **1.** Combiner le contenu et les liens fait gagner beaucoup face aux mots, et nettement face aux liens. Sur dix
+    graines, le GCN retrouve le thème de {_p(_m["GCN"]["noeuds"])} des articles de test. Il dépasse la régression
+    logistique de {_e(_m["GCN-LR"])} points. Il dépasse la propagation d'étiquettes de {_e(_m["GCN-LP"])} points.
+    Ces écarts sont mesurés sur les mêmes articles.
 
-    1. ...
-    2. ...
-    3. ...
+    Le MLP de base n'est pas une meilleure baseline du contenu. Il retrouve {_p(_m["MLP"]["noeuds"])}, et son écart
+    avec la régression logistique vaut {_e(_m["MLP-LR"])} points sur le test. Sur la validation, cet écart vaut
+    {_e(_m["val MLP-LR"])} points. Le tableau de base, sur trois graines, donne au GCN de
+    {_pct(_m["GCN"]["base3"][0])} à {_pct(_m["GCN"]["base3"][1])} % selon la graine. Mes dix graines vont de
+    {_pct(_m["GCN"]["etendue"][0])} à {_pct(_m["GCN"]["etendue"][1])} % selon la graine.
+
+    **2.** Non, l'attention du GAT n'apporte rien de mesurable sur Cora. Le GAT retrouve {_p(_m["GAT"]["noeuds"])},
+    et l'écart du GCN avec lui vaut {_e(_m["GCN-GAT"])} points. Le GCN gagne sur {_m["GCN gagne"]} graines sur 10.
+
+    L'attention apprise est presque uniforme. Je l'ai mesurée avec les poids de la dernière époque, sur les
+    {entier_fr(_att["cibles"])} articles d'au moins deux voisins. Son entropie vaut {_pct(_att["ent"][0][0])} % de
+    l'entropie d'une moyenne simple sur la première couche, et {nombre_fr(100 * _att["ent"][1][0], 2)} % sur la
+    seconde. Sur la première couche, {nombre_fr(100 * _att["pic"][0][0], 1)} % des articles seulement donnent à un
+    voisin plus du double du poids uniforme.
+
+    Sur la seconde couche, elle donne {_pct(_att["meme"][1])} % de son poids aux voisins du même thème. L'écart d'une moyenne simple avec elle
+    vaut {ecart_fr(_att["uni-att"][1], 2)} point. Celui des poids du GCN vaut {_e(_att["gcn-att"][1])} point.
+
+    L'attention pourrait servir sur un graphe où certains liens trompent. Pour le tester, j'ai ajouté
+    {entier_fr(_b["ajoutees"])} liens au hasard entre thèmes, jusqu'à ce que {nombre_fr(100 * _b["part"], 0)} %
+    seulement des liens relient deux articles du même thème. L'écart du GAT avec le GCN y vaut {_e(_b["GAT-GCN"])}
+    points. Face au MLP qui ignore le graphe, l'écart vaut {_e(_b["GAT-MLP"])} points pour le GAT et
+    {_e(_b["GCN-MLP"])} pour le GCN. Sur ce graphe bruité, cette attention n'apprend donc pas à écarter les mauvais
+    liens.
+
+    Le GAT coûte aussi plus cher à entraîner. Sa durée médiane vaut {nombre_fr(_m["GAT"]["duree"], 1)} s, contre
+    {nombre_fr(_m["GCN"]["duree"], 1)} s pour le GCN, soit {nombre_fr(_m["ratio durée"], 1)} fois plus. Je l'ai
+    mesurée sur le processeur {_m["processeur"]} de mon Mac, avec {_m["threads"]} threads, sans autre calcul en cours.
+
+    **3.** Le réseau le moins profond manque de voisinage, et le plus profond s'effondre sur une seule classe. Sur dix
+    graines, 1 couche donne {_p(_pr["1"]["noeuds"])} et 2 couches {_p(_pr["2"]["noeuds"])}. Avec 4 couches,
+    j'obtiens {_p(_pr["4"]["noeuds"])}, et avec 8 couches {_p(_pr["8"]["noeuds"])}. Le réseau à 8 couches fait donc autant que
+    répondre toujours {_c["classe_maj"]}, qui donne {_p(_c["plancher"])}.
+
+    Un GCN à une couche ne voit que les voisins directs. La deuxième couche ajoute les voisins des voisins. Le réseau à
+    1 couche a un écart de {_e(_pr["1"]["gain"])} points avec celui à 2 couches. Une régression logistique gagne aussi
+    {_e(_pr["lin2-1"])} points entre les mots propagés une fois et deux fois.
+
+    Le réseau à une couche est aussi freiné par son entraînement. Sans décroissance des poids, il gagne
+    {_e(_pr["1sd"]["gain"])} points. Avec 1 000 époques, il gagne {_e(_pr["1e1000"]["gain"])} points.
+
+    Le réseau à 8 couches n'apprend presque rien. Il prédit {_c["classe_maj"]} pour {_pct(_pr["8"]["maj"])} % des
+    articles. Son accuracy d'entraînement reste à {_p(_pr["8"]["train_fin"])}, un intervalle sur les graines seules.
+    Le hasard sur 7 thèmes donne {nombre_fr(100 * _c["uniforme"], 1)} %.
+
+    Le sur-lissage n'est pas la cause principale. Une régression logistique sur les mots propagés 8 fois garde
+    {_p(_pr["lineaire"][8])}. Dans ces mots, la part de la variance qui sépare les thèmes vaut
+    {_pct(_pr["themes_propages"][8])} %, contre {_pct(_pr["themes_propages"][0])} % pour les mots seuls. L'information
+    sur le thème est donc encore là après 8 propagations.
+
+    Le réseau à 8 couches ne l'apprend pas. Je l'ai mesuré sur la graine 0, avec les poids de la dernière époque.
+    Avant l'entraînement, ses couches cachées 2 à 7 ne portent que {_pct(min(_t8i))} à {_pct(max(_t8i))} % de
+    variance qui sépare les thèmes. Après l'entraînement, elles en portent {_pct(min(_t8))} à {_pct(max(_t8))} %,
+    alors que la couche cachée du réseau à 2 couches en porte {_pct(_pr["themes2_entraine"])} %.
+
+    Le défaut vient donc de l'entraînement d'un réseau profond sans connexion résiduelle. Les connexions résiduelles
+    le ramènent à {_p(_pr["8res"]["noeuds"])}, soit {_e(_pr["8res"]["gain"])} points. Sans décroissance des poids, il
+    atteint {_p(_pr["8sd"]["noeuds"])}. Avec une initialisation de Kaiming, il atteint {_p(_pr["8kai"]["noeuds"])}.
+
+    Le sur-lissage existe, mais plus loin (partie droite du deuxième graphique de cette étape). La régression a
+    {_e(_pr["lin8-16"])} points de plus avec 8 propagations qu'avec 16. Avec 64 propagations, elle tombe à
+    {_p(_pr["lineaire"][64])}.
+
+    Avant de conclure, il faut lancer plusieurs graines. À 1, 2 et 8 couches, l'étendue selon la graine ne dépasse pas
+    {nombre_fr(_ecart_max, 1)} points. À 4 couches, l'accuracy va {_et("4")} selon la graine. Il faut aussi comparer
+    au plancher de la classe la plus fréquente, et regarder l'accuracy d'entraînement.
     """)
+    _sortie
     return
 
 
