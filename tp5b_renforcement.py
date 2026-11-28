@@ -234,14 +234,438 @@ def _(mo, tp):
     return (score_regle_anticipee,)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def nombre_fr(valeur, decimales=2):
+        """Je renvoie le nombre écrit à la française, avec une virgule et le nombre de décimales demandé."""
+        return f"{valeur:.{decimales}f}".replace(".", ",").replace("-", "−")
+    return (nombre_fr,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def entier_fr(valeur):
+        """Je renvoie l'entier avec une espace insécable entre les milliers."""
+        return f"{int(round(float(valeur))):,}".replace(",", "\u00a0")
+    return (entier_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def pourcent_fr(triplet, decimales=1):
+        """Je renvoie une proportion et son intervalle en pour cent, à partir du triplet (valeur, bas, haut)."""
+        valeur, bas, haut = (100 * x for x in triplet)
+        return f"{nombre_fr(valeur, decimales)}\u00a0% ({nombre_fr(bas, decimales)} à {nombre_fr(haut, decimales)})"
+    return (pourcent_fr,)
+
+
+@app.cell(hide_code=True)
+def _(nombre_fr):
+    def ecart_fr(triplet, decimales=1, sur=None):
+        """Je renvoie un écart signé et son intervalle, à partir du triplet (valeur, bas, haut). L'argument sur dit
+        si l'intervalle porte sur les épisodes, les départs ou les graines."""
+        def signe(x):
+            return ("+" if x >= 0 else "") + nombre_fr(float(x), decimales)
+
+        valeur, bas, haut = triplet
+        etiquette = f", sur les {sur}" if sur else ""
+        return f"{signe(valeur)} ({signe(bas)} à {signe(haut)}{etiquette})"
+    return (ecart_fr,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def score_fr(triplet, decimales=1, sur=None):
+        """Je renvoie un score moyen et son intervalle, à partir du triplet (valeur, bas, haut), avec une espace
+        insécable entre les milliers. L'argument sur dit si l'intervalle porte sur les épisodes, les départs ou les
+        graines. Un écart négatif peut être passé en sens inverse avec oppose."""
+        def ecrire(x):
+            return f"{float(x):,.{decimales}f}".replace(",", "\u00a0").replace(".", ",").replace("-", "−")
+
+        valeur, bas, haut = triplet
+        etiquette = f", sur les {sur}" if sur else ""
+        return f"{ecrire(valeur)} ({ecrire(bas)} à {ecrire(haut)}{etiquette})"
+
+    def oppose(triplet):
+        """Je renvoie le triplet d'un écart pris dans l'autre sens, pour l'écrire sans signe."""
+        valeur, bas, haut = triplet
+        return (-valeur, -haut, -bas)
+    return oppose, score_fr
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def intervalle_episodes(valeurs):
+        """Je renvoie la moyenne et l'intervalle à 95 % de 2 000 tirages bootstrap sur les épisodes, ou None si la
+        liste est vide."""
+        v = np.asarray(valeurs, dtype=float).ravel()
+        if v.size == 0:
+            return None
+        moyennes = v[np.random.default_rng(0).integers(0, v.size, (2000, v.size))].mean(1)
+        return np.array([v.mean(), np.percentile(moyennes, 2.5), np.percentile(moyennes, 97.5)])
+    return (intervalle_episodes,)
+
+
+@app.cell(hide_code=True)
+def _(intervalle_episodes):
+    def intervalle_graines(par_graine):
+        """Je renvoie la moyenne et l'intervalle à 95 % du même bootstrap, tiré sur les graines. Cet intervalle ne
+        couvre que le hasard des graines."""
+        return intervalle_episodes(par_graine)
+    return (intervalle_graines,)
+
+
+@app.cell(hide_code=True)
+def _(torch):
+    def calcul_un_thread(fonction):
+        """J'exécute la fonction avec un seul thread de torch, puis je remets le nombre de threads d'avant."""
+        avant = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            return fonction()
+        finally:
+            torch.set_num_threads(avant)
+    return (calcul_un_thread,)
+
+
+@app.cell(hide_code=True)
+def _(np, tp):
+    def sauver_resultat(nom, resultat):
+        """Je sauve un dictionnaire de tableaux avec le cache de base. Un None devient NaN, pour que le cache se
+        relise sans objet Python."""
+        tableaux = {k: (np.array(np.nan) if v is None else np.asarray(v)) for k, v in resultat.items()}
+        tp.sauver_cache(nom, **tableaux)
+
+    def charger_resultat(nom):
+        """Je relis un résultat sauvé, ou je renvoie None. Une valeur seule redevient un nombre ou un texte, et un NaN
+        seul redevient None."""
+        brut = tp.charger_cache(nom)
+        if brut is None:
+            return None
+        def lire(v):
+            if v.shape != ():
+                return v
+            v = v.item()
+            return None if isinstance(v, float) and np.isnan(v) else v
+
+        return {k: lire(v) for k, v in brut.items()}
+    return charger_resultat, sauver_resultat
+
+
+@app.cell(hide_code=True)
+def _(np):
+    def jouer(politique, graine, horizon=500, env=None):
+        """Je joue un épisode de CartPole depuis la graine donnée. Je renvoie le score, la cause de fin (« mat »,
+        « rail » ou « troncature »), les observations et les actions."""
+        import gymnasium as gym
+
+        if env is None:
+            env = gym.make("CartPole-v1", max_episode_steps=horizon)
+        obs, _ = env.reset(seed=int(graine))
+        observations, actions, total, fini, termine = [obs], [], 0.0, False, False
+        while not fini:
+            action = int(politique(obs))
+            obs, recompense, termine, tronque, _ = env.step(action)
+            observations.append(obs)
+            actions.append(action)
+            total += recompense
+            fini = termine or tronque
+        u = env.unwrapped
+        if abs(obs[2]) > u.theta_threshold_radians:
+            cause = "mat"
+        elif abs(obs[0]) > u.x_threshold:
+            cause = "rail"
+        else:
+            cause = "troncature"
+        return total, cause, np.array(observations, dtype=np.float64), np.array(actions)
+    return (jouer,)
+
+
+@app.cell(hide_code=True)
+def _(jouer, np):
+    def evaluer(politique, graines, horizon=500, env=None):
+        """Je joue la politique sur chaque épisode de la liste. Je renvoie les scores, le compte des causes de fin,
+        et par épisode le |x| moyen, le plus grand |x| et le |angle| moyen, avec les observations et les actions."""
+        import gymnasium as gym
+
+        if env is None:
+            env = gym.make("CartPole-v1", max_episode_steps=horizon)
+        parties = [jouer(politique, g, horizon, env) for g in graines]
+        causes = [p[1] for p in parties]
+        return {
+            "scores": np.array([p[0] for p in parties]),
+            "causes": {c: causes.count(c) for c in ("mat", "rail", "troncature")},
+            "moy_x": np.array([np.abs(p[2][:, 0]).mean() for p in parties]),
+            "max_x": np.array([np.abs(p[2][:, 0]).max() for p in parties]),
+            "moy_angle": np.array([np.abs(p[2][:, 2]).mean() for p in parties]),
+            "observations": [p[2] for p in parties],
+            "actions": [p[3] for p in parties],
+        }
+    return (evaluer,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def regle(k, a=0.0, b=0.0):
+        """Je renvoie la règle qui pousse à droite quand angle + k × vitesse angulaire + a × position + b × vitesse
+        est positif."""
+        return lambda obs: int(obs[2] + k * obs[3] + a * obs[0] + b * obs[1] > 0)
+    return (regle,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_regles_s2 = mo.ui.run_button(label="Mesurer les règles sur mes épisodes (environ 20 secondes)")
+    bouton_regles_s2
+    return (bouton_regles_s2,)
+
+
+@app.cell(hide_code=True)
+def _(
+    bouton_regles_s2,
+    calcul_un_thread,
+    charger_resultat,
+    evaluer,
+    intervalle_episodes,
+    jouer,
+    mo,
+    np,
+    regle,
+    sauver_resultat,
+    time,
+    torch,
+    tp,
+):
+    # J'évalue les règles sur une grille de k, sur mes épisodes et sur un horizon plus long
+    def _calculer():
+        import gymnasium as gym
+        import platform
+        import subprocess
+
+        _debut = time.perf_counter()
+        _prof, _rap = range(1000, 1020), range(30000, 30200)
+        _r = {}
+
+        def _grille(nom, ks):
+            _r[f"k_{nom}"] = np.array(ks)
+            for _ens, _graines in (("prof", _prof), ("rap", _rap)):
+                _res = [evaluer(regle(k), _graines) for k in ks]
+                _r[f"{nom}_{_ens}"] = np.array([intervalle_episodes(e["scores"]) for e in _res])
+                _r[f"{nom}_{_ens}_500"] = np.array([(e["scores"] == 500).sum() for e in _res])
+                for _c in ("mat", "rail"):
+                    _r[f"{nom}_{_ens}_{_c}"] = np.array([e["causes"][_c] for e in _res])
+                _n = len(_graines)
+                _tous = [k for k, e in zip(ks, _res) if (e["scores"] == 500).sum() == _n]
+                _r[f"premier_{nom}_{_ens}"] = _tous[0] if _tous else None
+                _r[f"dernier_{nom}_{_ens}"] = _tous[-1] if _tous else None
+
+        _grille("curseur", [round(i * 0.05, 2) for i in range(21)])
+        _grille("fin", [round(i * 0.0025, 4) for i in range(13)])
+
+        # Le pas de temps du simulateur
+        _env = gym.make("CartPole-v1")
+        _obs = jouer(regle(0.25), 1000, env=_env)[2][:201]
+        _tau = _env.unwrapped.tau
+        _r["tau"] = _tau
+        _r["integrateur"] = np.array(_env.unwrapped.kinematics_integrator)
+        _r["ecart_euler"] = np.abs(_obs[1:, 2] - (_obs[:-1, 2] + _tau * _obs[:-1, 3])).max()
+
+        # Horizon de 5 000 pas
+        _long = range(31000, 31050)
+        _ks = [0.02, 0.05, 0.10, 0.25, 0.60]
+        _res = [evaluer(regle(k), _long, 5000) for k in _ks]
+        _r["h5000_k"] = np.array(_ks)
+        _r["h5000"] = np.array([intervalle_episodes(e["scores"]) for e in _res])
+        for _c in ("mat", "rail", "troncature"):
+            _r[f"h5000_{_c}"] = np.array([e["causes"][_c] for e in _res])
+
+        # Dérive du chariot au plafond
+        _res = [evaluer(regle(k), _rap) for k in (0.05, 0.25)]
+        _r["derive_k"] = np.array([0.05, 0.25])
+        _r["derive_moy_x"] = np.array([e["moy_x"].mean() for e in _res])
+        _r["derive_max_x"] = np.array([e["max_x"].mean() for e in _res])
+        _r["derive_pire_x"] = np.array([e["max_x"].max() for e in _res])
+
+        # Règle qui lit aussi le chariot, choisie sur ma sélection
+        _sel = range(20000, 20020)
+        _grille_c = {}
+        for _a in (-0.10, -0.05, 0.05, 0.10):
+            for _b in (-0.10, 0.00, 0.10):
+                _grille_c[(_a, _b)] = evaluer(regle(0.25, _a, _b), _sel, 5000)["scores"].mean()
+        _a, _b = sorted(_grille_c, key=lambda ab: (-_grille_c[ab], abs(ab[0]) + abs(ab[1]), -ab[0], -ab[1]))[0]
+        _an, _bn = max((ab for ab in _grille_c if ab[0] < 0), key=lambda ab: _grille_c[ab])
+        _r["chariot_grille"] = np.array([[a, b, m] for (a, b), m in _grille_c.items()])
+        _r["chariot_a"], _r["chariot_b"] = _a, _b
+        _r["chariot_neg_ab"] = np.array([_an, _bn])
+        _r["chariot_neg_sel"] = _grille_c[(_an, _bn)]
+        _r["chariot_neg_rap"] = intervalle_episodes(evaluer(regle(0.25, _an, _bn), _long, 5000)["scores"])
+        _e = evaluer(regle(0.25, _a, _b), _long, 5000)
+        _r["chariot_h5000"] = intervalle_episodes(_e["scores"])
+        _r["chariot_h5000_tronc"] = _e["causes"]["troncature"]
+        _r["chariot_h5000_moy_x"] = _e["moy_x"].mean()
+        _r["chariot_h5000_pire_x"] = _e["max_x"].max()
+        _e = evaluer(regle(0.25, _a, _b), _rap)
+        _r["chariot_h500"] = intervalle_episodes(_e["scores"])
+        _r["chariot_h500_moy_x"] = _e["moy_x"].mean()
+
+        # Hasard et règle de l'angle seul
+        _rng = np.random.default_rng(0)
+        _r["hasard_prof"] = np.mean([jouer(lambda obs: int(_rng.integers(2)), g)[0] for g in _prof])
+        _scores = []
+        for _g in _rap:
+            _rg = np.random.default_rng(_g)
+            _scores.append(jouer(lambda obs: int(_rg.integers(2)), _g)[0])
+        _r["hasard_rap"] = intervalle_episodes(_scores)
+        _r["angle_rap"] = _r["curseur_rap"][0]
+
+        # Le tableau de l'étape 1, toujours pousser à droite
+        _env = gym.make("CartPole-v1")
+        _obs, _ = _env.reset(seed=0)
+        _angles, _fin = [float(_obs[2])], 0
+        for _t in range(1, 1000):
+            _obs, _, _te, _tr, _ = _env.step(1)
+            _angles.append(float(_obs[2]))
+            if _te or _tr:
+                _fin = _t
+                break
+        _r["table1_angles"], _r["table1_fin"] = np.array(_angles), _fin
+
+        # Le processeur et les threads, pour citer les durées
+        try:
+            _proc = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            _proc = ""
+        _r["processeur"] = np.array(_proc or platform.processor())
+        _r["threads"] = torch.get_num_threads()
+        _r["duree"] = time.perf_counter() - _debut
+        return _r
+
+    _sauve = charger_resultat("tp5b_regles_s2")
+    if tp.lance(bouton_regles_s2):
+        regles_s2 = calcul_un_thread(_calculer)
+        sauver_resultat("tp5b_regles_s2", regles_s2)
+        regles_s2 = charger_resultat("tp5b_regles_s2")
+        _sortie = mo.md("Mes règles sont mesurées et sauvées.")
+    elif _sauve is not None:
+        regles_s2 = _sauve
+        _sortie = mo.md("Mes règles sont rechargées depuis leur sauvegarde.")
+    else:
+        regles_s2 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour mesurer les règles.")
+    _sortie
+    return (regles_s2,)
+
+
+@app.cell(hide_code=True)
+def _(mo, np, plt, regles_s2):
+    # Je trace le score de la règle selon k, sur les épisodes de base et sur les miens
+    mo.stop(regles_s2 is None, mo.md("Mon graphique des règles attend mes mesures."))
+    _r = regles_s2
+    _fig, _axes = plt.subplots(1, 2, figsize=(9, 3.2))
+    for _ax, _nom, _titre in ((_axes[0], "fin", "Près de zéro, grille fine"), (_axes[1], "curseur", "Toute la plage du curseur")):
+        _k = _r[f"k_{_nom}"]
+        for _ens, _lab, _coul in (("prof", "20 épisodes de base", "#1f77b4"), ("rap", "mes 200 épisodes", "#ff7f0e")):
+            _v = _r[f"{_nom}_{_ens}"]
+            _ax.plot(_k, _v[:, 0], marker="o", ms=3, color=_coul, label=_lab)
+            _ax.fill_between(_k, _v[:, 1], _v[:, 2], color=_coul, alpha=0.15)
+        _ax.axhline(500, color="#d62728", ls="--", lw=1, label="plafond de 500 pas")
+        _ax.set_title(_titre, fontsize=9)
+        _ax.set_xlabel("poids k de la vitesse angulaire", fontsize=8)
+        _ax.set_ylim(0, 520)
+    _axes[1].set_xticks(np.arange(0, 1.01, 0.1))
+    _axes[1].grid(axis="x", alpha=0.3)
+    _axes[0].axvline(float(_r["tau"]), color="grey", ls=":", lw=1, label="pas de temps du simulateur")
+    _axes[0].set_ylabel("score moyen (pas tenus)", fontsize=8)
+    _axes[0].legend(fontsize=7, loc="lower right")
+    _fig.suptitle("Le score de la règle avec anticipation selon k", fontsize=10)
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        "Chaque point est un score moyen avec son intervalle sur les épisodes. À gauche, la grille avance de 0,0025. "
+        "À droite, elle avance de 0,05, comme le curseur de base. Le score ne peut pas dépasser 500, car l'épisode "
+        "s'arrête au bout de 500 pas.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo, nombre_fr, np, regles_s2, score_fr):
+    # J'insère dans ma réponse les chiffres de mes mesures des règles
+    _question = r"""
     **Votre réponse :** à partir de quelle valeur de `k` la règle atteint-elle le score maximal ? Qu'a-t-il fallu
     **savoir** sur le problème pour écrire cette règle ? Gardez votre réponse en tête : elle servira à l'étape 7.
+    """
+    _pret = False
+    if regles_s2 is not None:
+        _r = regles_s2
+        _ks = [round(float(k), 2) for k in _r["k_curseur"]]
+        _i0, _i1 = _ks.index(round(float(_r["premier_curseur_prof"]), 2)), _ks.index(round(float(_r["dernier_curseur_prof"]), 2))
+        _pret = (_r["premier_curseur_prof"] == _r["premier_curseur_rap"] and _r["dernier_curseur_prof"] == _r["dernier_curseur_rap"]
+                 and bool((np.asarray(_r["curseur_prof_500"])[_i0:_i1 + 1] == 20).all())
+                 and bool((np.asarray(_r["curseur_rap_500"])[_i0:_i1 + 1] == 200).all())
+                 and int(np.asarray(_r["curseur_prof_mat"])[1:].sum() + np.asarray(_r["curseur_rap_mat"])[1:].sum()) == 0
+                 and float(_r["ecart_euler"]) < 1e-6 and int(_r["chariot_h5000_tronc"]) == 50 and float(_r["chariot_a"]) > 0
+                 and float(_r["chariot_neg_rap"][2]) < 5000)
+    if not _pret:
+        _sortie = mo.vstack([mo.md(_question + "\n    ...\n"), mo.callout(mo.md(
+            "Ma réponse s'affiche quand mon bouton de cette étape a tourné, ou que son résultat est sauvé, et quand mes "
+            "mesures disent ce que décrit ma réponse."), kind="warn")])
+    else:
+        _k = lambda x: nombre_fr(float(x), 4).rstrip("0").rstrip(",")
+        _i70, _i100 = _ks.index(0.7), _ks.index(1.0)
+        _a, _b = float(_r["chariot_a"]), float(_r["chariot_b"])
+        _sortie = mo.md(_question + f"""
+    Sur le curseur, la règle atteint le score maximal à partir de k = {_k(_r["premier_curseur_prof"])}. Mais le curseur
+    avance par pas de 0,05. Ma grille plus fine place donc le vrai seuil plus bas (graphique de cette étape). Sur chacun
+    des 20 épisodes de base, la règle tient les 500 pas dès k = {_k(_r["premier_fin_prof"])}. Sur chacun de mes 200
+    épisodes, elle les tient à partir de k = {_k(_r["premier_fin_rap"])}.
 
-    ...
+    Ce seuil a un sens physique. Le simulateur avance par pas de {nombre_fr(float(_r["tau"]), 2)} seconde. La somme
+    angle + 0,02 × vitesse angulaire donne donc l'angle du pas suivant. La règle tient dès qu'elle pousse du côté où le
+    mât va pencher au pas suivant. Le poids k est un temps d'anticipation, en secondes.
+
+    Le score de 500 est un plafond, car l'épisode s'arrête au bout de 500 pas. Tous les k de
+    {_k(_r["premier_curseur_prof"])} à {_k(_r["dernier_curseur_prof"])} l'atteignent sur chaque épisode des deux jeux.
+    Ce score ne dit donc pas quel k est le meilleur. J'ai prolongé 50 autres épisodes jusqu'à 5 000 pas. La règle tient
+    alors {score_fr(_r["h5000"][1], 0, "épisodes")} pas avec k = 0,05, et {score_fr(_r["h5000"][3], 0, "épisodes")}
+    pas avec k = 0,25.
+
+    Au-delà de {_k(_r["dernier_curseur_prof"])}, le score baisse. Le mât ne tombe jamais. C'est le chariot qui sort
+    du rail. Avec k = 0,70 puis k = 1, il sort {int(_r["curseur_prof_rail"][_i70])} puis
+    {int(_r["curseur_prof_rail"][_i100])} fois sur les 20 épisodes de base. Il sort {int(_r["curseur_rap_rail"][_i70])}
+    puis {int(_r["curseur_rap_rail"][_i100])} fois sur mes 200 épisodes.
+
+    Pour écrire cette règle, il a fallu savoir quelles cases de l'état donnent l'angle et sa vitesse. Il a fallu savoir
+    aussi que pousser à droite fait pencher le mât à gauche. Le tableau de l'étape 1 le montre. En poussant toujours à
+    droite, l'angle y descend jusqu'à {nombre_fr(float(_r["table1_angles"][-1]), 3)} rad, et l'épisode s'arrête au
+    pas {int(_r["table1_fin"])}. Il a fallu savoir enfin que la vitesse angulaire annonce la chute, puis régler k.
+
+    La règle ne lit jamais le chariot. Avec k = 0,25, il s'éloigne jusqu'à {nombre_fr(float(_r["derive_pire_x"][1]), 2)}
+    m du centre, pour un rail qui s'arrête à 2,4 m. J'ai donc ajouté à la règle la position et la vitesse du chariot,
+    avec des poids choisis sur d'autres épisodes ({nombre_fr(_a, 2)} et {nombre_fr(_b, 2)}). Le bon signe pousse du
+    côté où le chariot se trouve déjà. Le mât penche alors vers le centre, et la règle de l'angle ramène le chariot.
+
+    Cette règle tient 5 000 pas sur {int(_r["chariot_h5000_tronc"])} épisodes sur 50. Avec le signe opposé, la meilleure
+    règle ne tient que {score_fr(_r["chariot_neg_rap"], 0, "épisodes")} pas.
+
+    Enfin, k a été réglé sur les 20 épisodes qui servent aussi à le noter. Mes 200 autres épisodes donnent le même
+    seuil de {_k(_r["premier_curseur_rap"])} sur le curseur.
     """)
+    _sortie
     return
 
 
