@@ -719,8 +719,9 @@ def _(mo):
 def _(np):
     def choisir_action(q_valeurs, epsilon, rng):
         """Politique epsilon-gloutonne. Renvoie le numéro (int) de l'action choisie."""
-        # TODO 1
-        raise NotImplementedError("À compléter")
+        if rng.random() < epsilon:
+            return int(rng.integers(len(q_valeurs)))
+        return int(np.argmax(q_valeurs))
     return (choisir_action,)
 
 
@@ -757,8 +758,8 @@ def _(mo):
 def _(np):
     def mise_a_jour_q(Q, etat, action, recompense, etat_suivant, termine, alpha, gamma):
         """Applique une étape de Q-learning à la table Q (modifiée sur place)."""
-        # TODO 2
-        raise NotImplementedError("À compléter")
+        cible = recompense if termine else recompense + gamma * np.max(Q[etat_suivant])
+        Q[etat][action] += alpha * (cible - Q[etat][action])
     return (mise_a_jour_q,)
 
 
@@ -902,18 +903,285 @@ def _(
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(choisir_action, mise_a_jour_q, np, tp):
+    def entrainer_table_suivi(n_pas=60_000, graine=0, alpha=0.1, gamma=0.99):
+        """Je reprends la boucle de base du Q-learning ligne pour ligne. J'y ajoute seulement une copie de la table
+        tous les 2 500 pas, qui ne touche ni la table ni le générateur. Je renvoie la table, l'historique, les copies
+        avec leur pas, et le dernier pas joué."""
+        rng = np.random.default_rng(graine)
+        env = tp.creer_cartpole()
+        Q = np.zeros(tp.FORME_TABLE_Q)
+        historique, pas = [], 0
+        copies = []
+        while pas < n_pas:
+            obs, _ = env.reset(seed=int(rng.integers(1_000_000)))
+            etat, total, fini = tp.discretiser(obs), 0.0, False
+            while not fini:
+                epsilon = max(0.05, 1 - pas / (0.5 * n_pas))
+                action = choisir_action(Q[etat], epsilon, rng)
+                obs, recompense, termine, tronque, _ = env.step(action)
+                suivant = tp.discretiser(obs)
+                mise_a_jour_q(Q, etat, action, recompense, suivant, termine, alpha, gamma)
+                etat, total, pas, fini = suivant, total + recompense, pas + 1, termine or tronque
+                if pas % 2_500 == 0 and pas <= n_pas:  # copie seule
+                    copies.append((pas, Q.copy()))
+            historique.append((pas, total))
+        copies.append((pas, Q.copy()))
+        return Q, historique, copies, pas
+    return (entrainer_table_suivi,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_table_s3 = mo.ui.run_button(label="Entraîner la table sur dix graines, réglages et budget compris (environ 2 minutes et demie)")
+    bouton_table_s3
+    return (bouton_table_s3,)
+
+
+@app.cell(hide_code=True)
+def _(
+    N_PAS_TABLE,
+    bouton_table_s3,
+    calcul_un_thread,
+    charger_resultat,
+    entrainer_table_suivi,
+    entrainer_tabulaire,
+    evaluer,
+    intervalle_episodes,
+    intervalle_graines,
+    jouer,
+    mo,
+    np,
+    ok_todo1,
+    ok_todo2,
+    politique_table,
+    regle,
+    regles_s2,
+    sauver_resultat,
+    time,
+    tp,
+):
+    # J'entraîne la table sur dix graines et je la compare aux règles sur les mêmes épisodes
+    def _calculer():
+        _debut = time.perf_counter()
+        _graines = range(2) if tp.MODE_TEST else range(10)
+        _n = N_PAS_TABLE
+        _rap, _sel = range(30000, 30100), range(20000, 20010)
+        _r = {"graines": np.array(list(_graines)), "budget": _n}
+
+        def _scores(Q, graines):
+            return evaluer(politique_table(Q), graines)["scores"]
+
+        _runs, _durees = [], []
+        for _g in _graines:
+            _t = time.perf_counter()
+            _runs.append(entrainer_table_suivi(_n, _g))
+            _durees.append(time.perf_counter() - _t)
+        _ref = entrainer_tabulaire(_n, 0)[0]
+        _r["identique_seed0"] = bool(np.array_equal(_ref, _runs[0][0]))
+        _rap_m = np.array([_scores(run[0], _rap) for run in _runs])
+        _r["prof10"] = np.array([tp.evaluer_politique(politique_table(run[0])) for run in _runs])
+        _r["rap_par_graine"] = _rap_m.mean(1)
+        _r["rap_episodes"] = _rap_m
+        _r["prof10_episodes"] = np.array([_scores(run[0], range(1000, 1010)) for run in _runs])
+        _r["rap"] = intervalle_graines(_rap_m.mean(1))
+        _r["prof10_ci"] = intervalle_graines(_r["prof10"])
+        _r["visites"] = np.array([(run[0] != 0).any(-1).mean() for run in _runs])
+        _r["une_action"] = np.array([((run[0] != 0).sum(-1) == 1)[(run[0] != 0).any(-1)].mean() for run in _runs])
+        _r["pas_final"] = np.array([run[3] for run in _runs])
+        _r["n_500"], _r["n_episodes"] = int((_rap_m == 500).sum()), _rap_m.size
+        _r["visites_par_case"] = np.array([_n / (run[0] != 0).any(-1).sum() for run in _runs])
+
+        # Vérification contre le cache de base, sur les graines communes
+        _base = tp.charger_cache("tp5_tabulaire")
+        if _base is not None:
+            _m = min(len(_base["scores"]), len(_r["prof10"]))
+            _r["ecart_base"] = float(np.abs(_base["scores"][:_m] - _r["prof10"][:_m]).max())
+        else:
+            _r["ecart_base"] = None
+
+        # Écarts appariés avec le hasard et les règles
+        _hasard = []
+        for _e in _rap:
+            _rg = np.random.default_rng(_e)
+            _hasard.append(jouer(lambda obs: int(_rg.integers(2)), _e)[0])
+        _hasard = np.array(_hasard)
+        _angle = evaluer(regle(0.0), _rap)["scores"]
+        _r25 = evaluer(regle(0.25), _rap)["scores"]
+        _r["hasard"] = intervalle_episodes(_hasard)
+        _r["regle25"] = intervalle_episodes(_r25)
+        _r["moins_hasard"] = intervalle_graines((_rap_m - _hasard).mean(1))
+        _r["moins_angle"] = intervalle_graines((_rap_m - _angle).mean(1))
+        _r["moins_regle25"] = intervalle_graines((_rap_m - _r25).mean(1))
+
+        # Les copies de la table sur ma sélection, et la copie de mi-parcours
+        _tient = []
+        for run in _runs:
+            _sc = [_scores(Q, _sel).mean() for _, Q in run[2]]
+            _i = next((i for i in range(len(_sc)) if all(s >= 475 for s in _sc[i:])), None)
+            _tient.append(-1 if _i is None else run[2][_i][0])
+        _r["tient_475"] = np.array(_tient)
+        _mi = [dict(run[2]).get(_n // 2) for run in _runs]
+        if all(Q is not None for Q in _mi):
+            _mi_m = np.array([_scores(Q, _rap) for Q in _mi])
+            _r["final_moins_mi"] = intervalle_graines((_rap_m - _mi_m).mean(1))
+        else:
+            _r["final_moins_mi"] = None
+
+        # La grille du formulaire de base, sur les mêmes graines
+        _cles, _ga, _ecarts, _seed0, _qmax = [], [], [], [], []
+        for _gamma in (0.99, 0.5):
+            for _alpha in (0.05, 0.1, 0.3, 0.5, 1.0):
+                if (_gamma, _alpha) == (0.99, 0.1):
+                    _tables = [run[0] for run in _runs]
+                else:
+                    _tables = [entrainer_tabulaire(_n, g, alpha=_alpha, gamma=_gamma)[0] for g in _graines]
+                _m = np.array([_scores(Q, _rap) for Q in _tables])
+                _cles.append([_gamma, _alpha])
+                _ga.append(intervalle_graines(_m.mean(1)))
+                _ecarts.append(intervalle_graines((_m - _rap_m).mean(1)))
+                _seed0.append(tp.evaluer_politique(politique_table(_tables[0])))
+                _qmax.append([Q.max() for Q in _tables])
+        _r["form_cles"], _r["form_rap"], _r["form_ecart"] = np.array(_cles), np.array(_ga), np.array(_ecarts)
+        _r["form_seed0"], _r["form_qmax"] = np.array(_seed0), np.array(_qmax)
+
+        # Cinq fois le budget
+        _tables5 = [entrainer_tabulaire(5 * _n, g)[0] for g in _graines]
+        _m5 = np.array([_scores(Q, _rap) for Q in _tables5])
+        _r["x5_rap"] = intervalle_graines(_m5.mean(1))
+        _r["x5_par_graine"] = _m5.mean(1)
+        _r["x5_ecart"] = intervalle_graines((_m5 - _rap_m).mean(1))
+        _r["x5_tous_500"] = int((_m5 == 500).all(1).sum())
+
+        # Question 3
+        _r["q3_cases"] = int(np.prod(tp.FORME_TABLE_Q[:-1]))
+        _r["q3_etats_20"] = float(8 ** 20)
+        _r["q3_octets_20"] = float(8 ** 20 * 2 * 8)
+        _r["q3_log_gris"] = 84 * 84 * np.log10(256)
+        _r["q3_log_couleur"] = 64 * 64 * 3 * np.log10(256)
+        _r["duree_mediane"] = float(np.median(_durees))
+        _r["duree"] = time.perf_counter() - _debut
+        return _r
+
+    _sauve = charger_resultat("tp5b_table_s3")
+    if not (ok_todo1 and ok_todo2):
+        table_s3 = None
+        _sortie = mo.md("Ma table attend que les TODO 1 et 2 soient réussis.")
+    elif regles_s2 is None:
+        table_s3 = None
+        _sortie = mo.md("Ma table attend mes mesures des règles, plus haut.")
+    elif tp.lance(bouton_table_s3):
+        sauver_resultat("tp5b_table_s3", calcul_un_thread(_calculer))
+        table_s3 = charger_resultat("tp5b_table_s3")
+        _sortie = mo.md("Ma table est entraînée sur dix graines et sauvée.")
+    elif _sauve is not None:
+        table_s3 = _sauve
+        _sortie = mo.md("Ma table est rechargée depuis sa sauvegarde.")
+    else:
+        table_s3 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour entraîner la table.")
+    if table_s3 is not None and ((table_s3["ecart_base"] is not None and float(table_s3["ecart_base"]) > 0) or not bool(table_s3["identique_seed0"])):
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md("Ma copie de la boucle ne redonne pas les scores de base."), kind="warn")])
+    _sortie
+    return (table_s3,)
+
+
+@app.cell(hide_code=True)
+def _(entier_fr, intervalle_episodes, mo, nombre_fr, np, oppose, score_fr, table_s3):
+    # J'insère sous chaque question les chiffres de ma table sur dix graines
+    _q1 = r"""
     **Votre réponse :**
 
     1. Sans rien connaître de la physique, la table fait-elle mieux que le hasard ? Mieux que la règle écrite à la main ?
+    """
+    _q2 = r"""
     2. Les trois essais ne diffèrent que par leurs tirages aléatoires. Que pensez-vous de l'écart entre leurs scores ?
+    """
+    _q3 = r"""
     3. Avec ce découpage, la table a 2 304 états. Combien en aurait-elle si l'état comptait 20 nombres découpés
        chacun en 8 intervalles ? Et si l'état était une image ? Concluez sur la limite de l'approche.
+    """
+    _pret = False
+    if table_s3 is not None:
+        _r = table_s3
+        _cles = [tuple(c) for c in np.asarray(_r["form_cles"]).tolist()]
+        _i03, _i05g, _idef = _cles.index((0.99, 0.3)), _cles.index((0.5, 0.1)), _cles.index((0.99, 0.1))
+        _rp = np.asarray(_r["rap_par_graine"])
+        _pret = (len(_rp) > 1 and float(_r["moins_hasard"][1]) > 0 and float(_r["moins_angle"][1]) > 0
+                 and float(_r["moins_regle25"][2]) < 0 and float(_r["regle25"][1]) == 500
+                 and 1.5 <= _rp.max() / _rp.min() <= 3 and _r["form_seed0"][_i03] < _r["form_seed0"][_idef]
+                 and float(_r["form_ecart"][_i03][1]) > 0 and float(_r["form_ecart"][_i05g][2]) < 0
+                 and float(np.max(_r["form_qmax"][_i05g])) <= 2 and float(_r["x5_ecart"][1]) > 0
+                 and int(_r["x5_tous_500"]) >= 1)
+    if not _pret:
+        _sortie = mo.vstack([mo.md(_q1 + _q2 + _q3 + "\n    ...\n"), mo.callout(mo.md(
+            "Mes réponses s'affichent quand mon bouton de cette étape a tourné, ou que son résultat est sauvé, et quand "
+            "mes mesures disent ce que décrivent mes réponses."), kind="warn")])
+    else:
+        _n = lambda x, d=1: nombre_fr(float(x), d)
+        _g = len(_r["graines"])
+        _vis, _une = 100 * np.asarray(_r["visites"]), 100 * np.asarray(_r["une_action"])
+        _pc = " %"
+        _sortie = mo.md(_q1 + f"""
+    Oui face au hasard et à la règle de l'angle seul, non face à la règle avec anticipation. Sur mes 100 épisodes et
+    {_g} graines, la table dépasse le hasard de {score_fr(_r["moins_hasard"], 1, "graines")} points. Elle dépasse la
+    règle de l'angle de {score_fr(_r["moins_angle"], 1, "graines")} points. Elle reste
+    {score_fr(oppose(_r["moins_regle25"]), 1, "graines")} points sous la règle avec anticipation. Cet écart est un
+    minimum, car cette règle atteint le plafond de 500 pas sur chaque épisode.
 
-    ...
+    Le budget limite la table. Avec {entier_fr(5 * int(_r["budget"]))} pas au lieu de {entier_fr(_r["budget"])}, elle
+    atteint {score_fr(_r["x5_rap"], 1, "graines")}. Alors, {int(_r["x5_tous_500"])} graines sur {_g} tiennent 500 pas
+    sur chaque épisode.
+    """ + _q2 + f"""
+    L'écart entre les trois essais est grand, et un seul essai ne dit presque rien de la méthode. Sur {_g} graines, la
+    table va de {_n(_rp.min())} à {_n(_rp.max())} selon la graine, du simple au double. Sa moyenne vaut
+    {score_fr(_r["rap"], 1, "graines")}.
+
+    Le score sur 10 épisodes ajoute son propre bruit. La graine 1 obtient
+    {score_fr(intervalle_episodes(_r["prof10_episodes"][1]), 1, "épisodes")} sur les 10 épisodes de base. Elle obtient
+    {score_fr(intervalle_episodes(_r["rap_episodes"][1]), 1, "épisodes")} sur mes 100 épisodes.
+
+    Le formulaire de base montre le même piège, car il n'entraîne que la graine 0. Avec alpha = 0,3, il affiche
+    {_n(_r["form_seed0"][_i03])} contre {_n(_r["form_seed0"][_idef])} avec les réglages de base. Sur {_g} graines,
+    alpha = 0,3 fait pourtant gagner {score_fr(_r["form_ecart"][_i03], 1, "graines")} points. Réglé sur gamma = 0,5, le
+    formulaire affiche {_n(_r["form_seed0"][_i05g])} pour la graine 0. Sur {_g} graines, gamma = 0,5 fait perdre
+    {score_fr(oppose(_r["form_ecart"][_i05g]), 1, "graines")} points.
+
+    Avec gamma = 0,5, les valeurs Q ne dépassent plus {_n(np.max(_r["form_qmax"][_i05g]))}. La table ne regarde alors
+    qu'environ deux pas devant elle, trop peu pour voir venir la chute.
+    """ + _q3 + f"""
+    Avec 20 nombres découpés en 8 intervalles, la table aurait 8 puissance 20, soit environ
+    {_n(_r["q3_etats_20"] / 1e18, 2)} × 10 puissance 18 états. Pour deux actions, à 8 octets par valeur, il faudrait
+    environ {_n(_r["q3_octets_20"] / 1e19, 2)} × 10 puissance 19 octets, soit environ
+    {_n(_r["q3_octets_20"] / 1e18, 1)} millions de téraoctets. Une image en niveaux de gris de 84 × 84 pixels
+    donnerait environ 10 puissance {entier_fr(_r["q3_log_gris"])} états. Une image couleur de 64 × 64 pixels en
+    donnerait 10 puissance {entier_fr(_r["q3_log_couleur"])}.
+
+    Une table ne tient donc pas en mémoire dès que l'état grandit. Elle ne généralise pas non plus d'une case à sa
+    voisine. Même ici, elle ne voit que {_n(_vis.min(), 0)} à {_n(_vis.max(), 0)}{_pc} de ses
+    {entier_fr(_r["q3_cases"])} cases, chacune environ {entier_fr(np.mean(_r["visites_par_case"]))} fois. Dans
+    {_n(_une.min(), 0)} à {_n(_une.max(), 0)}{_pc} de ces cases, une seule des deux actions a été essayée. Le budget
+    limite déjà ce petit découpage, puisque 5 fois plus de pas font passer la table de {_n(_r["rap"][0])} à
+    {_n(_r["x5_rap"][0])}.
     """)
+    _sortie
     return
 
 
@@ -984,8 +1252,7 @@ def _(mo):
 @app.function
 def cibles_dqn(recompenses, q_suivants, termines, gamma):
     """Cibles de régression de DQN, une par transition, sans gradient."""
-    # TODO 3
-    raise NotImplementedError("À compléter")
+    return (recompenses + gamma * (1 - termines) * q_suivants.max(dim=1).values).detach()
 
 
 @app.cell(hide_code=True)
@@ -1122,21 +1389,302 @@ def _(
     return (resultats_dqn,)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(ReseauQ, choisir_action, copy, nn, np, politique_reseau, time, torch, tp):
+    def entrainer_dqn_suivi(n_pas=30_000, graine=0, gamma=0.99, taille_lot=64, lr=1e-3, tau=0.005, capacite=20_000):
+        """Je reprends la boucle DQN de base ligne pour ligne. J'y ajoute seulement une copie du réseau à chaque
+        évaluation et le temps passé à évaluer. Je renvoie son dictionnaire, les douze copies et ce temps."""
+        torch.manual_seed(graine)
+        rng = np.random.default_rng(graine)
+        env = tp.creer_cartpole()
+        reseau, reseau_cible = ReseauQ(), ReseauQ()
+        reseau_cible.load_state_dict(reseau.state_dict())
+        optimiseur = torch.optim.Adam(reseau.parameters(), lr=lr)
+        memoire = tp.MemoireRejeu(capacite)
+        historique, evaluations, meilleur_score, meilleur_poids = [], [], -1.0, None
+        copies, temps_evaluation = [], 0.0
+        obs, _ = env.reset(seed=graine)
+        total = 0.0
+        for pas in range(1, n_pas + 1):
+            epsilon = max(0.02, 1 - pas / (0.2 * n_pas))
+            with torch.no_grad():
+                q_valeurs = reseau(torch.as_tensor(obs)[None])[0].numpy()
+            action = choisir_action(q_valeurs, epsilon, rng)
+            suivant, recompense, termine, tronque, _ = env.step(action)
+            memoire.ajouter(obs, action, recompense, suivant, termine)
+            obs, total = suivant, total + recompense
+            if termine or tronque:
+                historique.append((pas, total))
+                obs, _ = env.reset()
+                total = 0.0
+            if len(memoire) >= 1_000:
+                etats, actions, recompenses, suivants, termines = memoire.tirer(taille_lot, rng)
+                q_predits = reseau(etats).gather(1, actions[:, None])[:, 0]
+                cibles = cibles_dqn(recompenses, reseau_cible(suivants), termines, gamma)
+                perte = nn.functional.smooth_l1_loss(q_predits, cibles)
+                optimiseur.zero_grad()
+                perte.backward()
+                nn.utils.clip_grad_norm_(reseau.parameters(), 10)
+                optimiseur.step()
+                with torch.no_grad():
+                    for p, p_cible in zip(reseau.parameters(), reseau_cible.parameters()):
+                        p_cible.mul_(1 - tau).add_(tau * p)
+            if pas % 2_500 == 0:
+                debut = time.perf_counter()  # mesure seule
+                score = tp.evaluer_politique(politique_reseau(reseau), 5, premiere_graine=500)
+                temps_evaluation += time.perf_counter() - debut  # mesure seule
+                copies.append(copy.deepcopy(reseau.state_dict()))  # copie seule
+                evaluations.append((pas, score))
+                if score >= meilleur_score:
+                    meilleur_score, meilleur_poids = score, copy.deepcopy(reseau.state_dict())
+        meilleur = ReseauQ()
+        meilleur.load_state_dict(meilleur_poids)
+        return {"dernier": reseau, "meilleur": meilleur, "historique": historique, "evaluations": evaluations,
+                "copies": copies, "temps_evaluation": temps_evaluation}
+    return (entrainer_dqn_suivi,)
+
+
+@app.cell(hide_code=True)
+def _(ReseauQ, np, torch):
+    def poids_vers_tableau(reseau):
+        """Je mets tous les poids d'un ReseauQ bout à bout dans un tableau plat."""
+        return np.concatenate([p.detach().numpy().ravel() for p in reseau.state_dict().values()]).astype(np.float32)
+
+    def tableau_vers_reseau(tableau):
+        """Je reconstruis un ReseauQ à partir de son tableau plat."""
+        reseau = ReseauQ()
+        etat, debut = reseau.state_dict(), 0
+        for cle, valeur in etat.items():
+            fin = debut + valeur.numel()
+            etat[cle] = torch.as_tensor(np.asarray(tableau[debut:fin], dtype=np.float32)).reshape(valeur.shape)
+            debut = fin
+        reseau.load_state_dict(etat)
+        return reseau
+    return poids_vers_tableau, tableau_vers_reseau
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_dqn_s4 = mo.ui.run_button(label="Entraîner DQN sur dix graines et suivre ses copies (environ 2 minutes et demie)")
+    bouton_dqn_s4
+    return (bouton_dqn_s4,)
+
+
+@app.cell(hide_code=True)
+def _(
+    N_PAS,
+    ReseauQ,
+    bouton_dqn_s4,
+    calcul_un_thread,
+    charger_resultat,
+    entrainer_dqn,
+    entrainer_dqn_suivi,
+    evaluer,
+    intervalle_graines,
+    mo,
+    np,
+    ok_todo1,
+    ok_todo3,
+    poids_vers_tableau,
+    politique_reseau,
+    sauver_resultat,
+    time,
+    torch,
+    tp,
+):
+    # J'entraîne DQN sur dix graines et je mesure le réseau gardé, ses copies et le coût de la sélection
+    def _calculer():
+        _debut = time.perf_counter()
+        _graines = range(2) if tp.MODE_TEST else range(10)
+        _rap, _sel = range(30000, 30100), range(20000, 20010)
+        _r = {"graines": np.array(list(_graines)), "budget": N_PAS}
+        _runs, _durees = [], []
+        for _g in _graines:
+            _t = time.perf_counter()
+            _runs.append(entrainer_dqn_suivi(N_PAS, _g))
+            _durees.append(time.perf_counter() - _t)
+        _ref = entrainer_dqn(N_PAS, 0)
+        _r["identique_seed0"] = bool(all(torch.equal(a, b) for a, b in zip(_ref["dernier"].state_dict().values(),
+                                                                         _runs[0]["dernier"].state_dict().values())))
+        _courbes = np.array([[e[1] for e in run["evaluations"]] for run in _runs])
+        _r["courbes"] = _courbes
+        _r["pas_courbe"] = np.array([e[0] for e in _runs[0]["evaluations"]])
+        _dernier, _garde, _sel_m, _tient, _garde_pas, _egal = [], [], [], [], [], []
+        _poids_d, _poids_g = [], []
+        for run, _c in zip(_runs, _courbes):
+            _ki = max(i for i, s in enumerate(_c) if s == _c.max())
+            _garde_pas.append(run["evaluations"][_ki][0])
+            _egal.append(all(torch.equal(a, b) for a, b in zip(run["meilleur"].state_dict().values(),
+                                                                 run["dernier"].state_dict().values())))
+            _dernier.append(evaluer(politique_reseau(run["dernier"]), _rap)["scores"])
+            _garde.append(evaluer(politique_reseau(run["meilleur"]), _rap)["scores"])
+            _sc = [evaluer(politique_reseau(_net_from(sd)), _sel)["scores"].mean() for sd in run["copies"]]
+            _sel_m.append(_sc)
+            _i = next((i for i in range(len(_sc)) if all(s >= 475 for s in _sc[i:])), None)
+            _tient.append(-1 if _i is None else run["evaluations"][_i][0])
+            _poids_d.append(poids_vers_tableau(run["dernier"]))
+            _poids_g.append(poids_vers_tableau(run["meilleur"]))
+        _dernier, _garde = np.array(_dernier), np.array(_garde)
+        _r["prof_dernier"] = np.array([tp.evaluer_politique(politique_reseau(run["dernier"])) for run in _runs])
+        _r["prof_garde"] = np.array([tp.evaluer_politique(politique_reseau(run["meilleur"])) for run in _runs])
+        _r["rap_dernier_par_graine"], _r["rap_garde_par_graine"] = _dernier.mean(1), _garde.mean(1)
+        _r["rap_dernier"] = intervalle_graines(_dernier.mean(1))
+        _r["rap_garde"] = intervalle_graines(_garde.mean(1))
+        _r["garde_moins_dernier"] = intervalle_graines((_garde - _dernier).mean(1))
+        _r["garde_est_dernier"] = np.array(_egal)
+        _r["garde_pas"] = np.array(_garde_pas)
+        _r["pas_evaluation"] = _courbes.sum(1) * 5
+        _r["pas_evaluation_ci"] = intervalle_graines(_r["pas_evaluation"])
+        _r["inflation_par_graine"] = np.array([_c[_r["pas_courbe"].tolist().index(p)] for _c, p in zip(_courbes, _garde_pas)]) - _garde.mean(1)
+        _r["inflation"] = intervalle_graines(_r["inflation_par_graine"])
+        _r["copies_sel"] = np.array(_sel_m)
+        _r["tient_475"] = np.array(_tient)
+        _premier, _rechute = [], []
+        for _c in _courbes:
+            _i = next((i for i, s in enumerate(_c) if s >= 500), None)
+            _premier.append(-1 if _i is None else int(_r["pas_courbe"][_i]))
+            _rechute.append(_i is not None and any(_c[_i] - s >= 100 for s in _c[_i + 1:]))
+        _r["premier_500"], _r["rechute"] = np.array(_premier), np.array(_rechute)
+        _r["poids_dernier"], _r["poids_garde"] = np.array(_poids_d), np.array(_poids_g)
+
+        # Les trois courbes de base, lues dans son cache, ou mes premières graines à défaut
+        _base = tp.charger_cache("tp5_dqn")
+        if _base is not None:
+            _r["courbes_base"], _r["courbes_base_source"] = _base["evals"], np.array("cache")
+            _m = min(len(_base["dernier"]), len(_r["prof_dernier"]))
+            _r["ecart_base"] = float(max(np.abs(_base["dernier"][:_m] - _r["prof_dernier"][:_m]).max(),
+                                         np.abs(_base["meilleur"][:_m] - _r["prof_garde"][:_m]).max()))
+        else:
+            _r["courbes_base"], _r["courbes_base_source"] = _courbes[:3], np.array("graines")
+            _r["ecart_base"] = None
+        _r["duree_mediane"] = float(np.median(_durees))
+        _r["part_evaluation"] = float(np.median([run["temps_evaluation"] / d for run, d in zip(_runs, _durees)]))
+        _r["duree"] = time.perf_counter() - _debut
+        return _r
+
+    def _net_from(etat):
+        _n = ReseauQ()
+        _n.load_state_dict(etat)
+        return _n
+
+    _sauve = charger_resultat("tp5b_dqn_s4")
+    if not (ok_todo1 and ok_todo3):
+        dqn_s4 = None
+        _sortie = mo.md("Mon DQN attend que les TODO 1 et 3 soient réussis.")
+    elif tp.lance(bouton_dqn_s4):
+        sauver_resultat("tp5b_dqn_s4", calcul_un_thread(_calculer))
+        dqn_s4 = charger_resultat("tp5b_dqn_s4")
+        _sortie = mo.md("Mon DQN est entraîné sur dix graines et sauvé.")
+    elif _sauve is not None:
+        dqn_s4 = _sauve
+        _sortie = mo.md("Mon DQN est rechargé depuis sa sauvegarde.")
+    else:
+        dqn_s4 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour entraîner DQN.")
+    if dqn_s4 is not None and ((dqn_s4["ecart_base"] is not None and float(dqn_s4["ecart_base"]) > 0) or not bool(dqn_s4["identique_seed0"])):
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md("Ma copie de la boucle ne redonne pas les scores de base."), kind="warn")])
+    _sortie
+    return (dqn_s4,)
+
+
+@app.cell(hide_code=True)
+def _(dqn_s4, entier_fr, mo, nombre_fr, np, score_fr):
+    # J'insère sous chaque question les chiffres de mon DQN sur dix graines
+    _q1 = r"""
     **Votre réponse :**
 
     1. Les courbes montent-elles régulièrement, comme la courbe d'un entraînement supervisé ? Décrivez ce que vous
        voyez, essai par essai.
+    """
+    _q2 = r"""
     2. Lisez sur les courbes le score qu'aurait eu chaque essai si on l'avait arrêté à 20 000 pas, puis à
        25 000 pas. Pourquoi conserve-t-on le meilleur réseau évalué plutôt que le dernier ? Et pourquoi le
        tableau mesure-t-il les scores sur d'autres épisodes que ceux qui ont servi à choisir ce réseau ?
+    """
+    _q3 = r"""
     3. Si vous n'aviez lancé qu'un seul essai, qu'auriez-vous conclu ? Que faut-il exiger d'un résultat publié
        en apprentissage par renforcement ?
+    """
+    _pret = False
+    if dqn_s4 is not None and len(dqn_s4["pas_courbe"]) == 12:
+        _r = dqn_s4
+        _c = np.asarray(_r["courbes_base"])
+        _pas = [int(p) for p in _r["pas_courbe"]]
+        _i20, _i25 = _pas.index(20000), _pas.index(25000)
+        _i2_500, _i3_500 = int(np.argmax(_c[1] >= 500)), int(np.argmax(_c[2] >= 500))
+        _est = np.asarray(_r["garde_est_dernier"])
+        _pret = (_c.shape[0] == 3 and _c[0, -1] == 500 and _c[1].max() == 500 and _c[1, -1] < 500
+                 and _i2_500 == _i25 + 1 and bool((_c[2, _i3_500:] == 500).all()) and _c[2, _i25] < 500
+                 and bool(_est[0]) and not bool(_est[1]) and bool(_est[2]) and float(_r["garde_moins_dernier"][1]) <= 0
+                 and _r["prof_dernier"][0] == 500 and _r["prof_dernier"][2] == 500 and _r["prof_garde"][1] == 500
+                 and _r["prof_dernier"][1] < 300)
+    if not _pret:
+        _sortie = mo.vstack([mo.md(_q1 + _q2 + _q3 + "\n    ...\n"), mo.callout(mo.md(
+            "Mes réponses s'affichent quand mon bouton de cette étape a tourné, ou que son résultat est sauvé, et quand "
+            "les courbes ont la forme que décrivent mes réponses."), kind="warn")])
+    else:
+        _n = lambda x, d=0: nombre_fr(float(x), d)
+        _premier = [int(p) for p in _r["premier_500"] if p > 0]
+        _g = len(_r["graines"])
+        _pc = " %"
+        _sortie = mo.md(_q1 + f"""
+    Non, aucune courbe ne monte régulièrement. L'essai 1 oscille entre {_n(_c[0].min())} et {_n(_c[0].max())}, et
+    finit à {_n(_c[0, -1])}. L'essai 2 reste entre {_n(_c[1][_c[1] < 500].min())} et {_n(_c[1][_c[1] < 500].max())},
+    touche {_n(_c[1].max())} à {entier_fr(_pas[_i2_500])} pas, puis retombe à {_n(_c[1, -1])}. L'essai 3 descend de
+    {_n(_c[2][:6].max())} à {_n(_c[2][:9].min())}, puis remonte à {_n(_c[2][_i25])} à 25 000 pas et à 500 à partir de
+    {entier_fr(_pas[_i3_500])} pas.
 
-    ...
+    Chaque point de ces courbes est un score sur 5 épisodes. Sur mes {_g} graines, le premier score de 500 arrive
+    entre {entier_fr(min(_premier))} et {entier_fr(max(_premier))} pas. Ensuite, {int(np.sum(_r["rechute"]))} graines
+    sur {_g} retombent de 100 points ou plus.
+    """ + _q2 + f"""
+    À 20 000 pas, les trois essais auraient obtenu {_n(_c[0, _i20])}, {_n(_c[1, _i20])} et {_n(_c[2, _i20])}. À 25 000
+    pas, ils auraient obtenu {_n(_c[0, _i25])}, {_n(_c[1, _i25])} et {_n(_c[2, _i25])}. Arrêter 5 000 pas plus tard
+    fait passer l'essai 1 de {_n(_c[0, _i20])} à {_n(_c[0, _i25])}. Arrêter 2 500 pas plus tard fait passer l'essai 2
+    de {_n(_c[1, _i25])} à 500, avant qu'il ne retombe à {_n(_c[1, -1])}.
+
+    On garde le meilleur réseau parce que l'entraînement peut perdre ce qu'il a appris, comme l'essai 2. Pourtant, le
+    réseau gardé est le dernier pour les essais 1 et 3, et pour {int(_est.sum())} graines sur {_g}. Garder le meilleur
+    ne change donc que {_g - int(_est.sum())} graines. Son gain sur {_g} graines,
+    {score_fr(_r["garde_moins_dernier"], 1, "graines")} points, n'est pas établi.
+
+    On mesure sur d'autres épisodes parce que le meilleur de 12 réseaux, choisi sur 5 épisodes, est favorisé par ces
+    épisodes. Ici, cet avantage reste petit, {score_fr(_r["inflation"], 1, "graines")} points. Le réseau choisit
+    toujours la même action pour un même état. Il joue donc presque de la même façon sur des départs proches.
+
+    Garder le meilleur a aussi un coût. Les 12 évaluations jouent {score_fr(_r["pas_evaluation_ci"], 0, "graines")}
+    pas par essai. C'est {_n(100 * float(_r["pas_evaluation_ci"][0]) / int(_r["budget"]))}{_pc} de plus que les
+    {entier_fr(_r["budget"])} pas comptés.
+    """ + _q3 + f"""
+    Avec l'essai 2 seul, la courbe et le dernier réseau, à {_n(_r["prof_dernier"][1], 1)} dans le tableau de base,
+    auraient fait croire que DQN échoue. Seul le réseau gardé, au plafond de 500, l'aurait sauvé. Avec l'essai 1 ou
+    l'essai 3 seul, DQN aurait semblé résoudre CartPole.
+
+    Sur {_g} graines, le dernier réseau obtient {score_fr(_r["rap_dernier"], 1, "graines")} sur mes 100 épisodes. Il
+    va de {_n(np.min(_r["rap_dernier_par_graine"]), 1)} à {_n(np.max(_r["rap_dernier_par_graine"]))} selon la graine.
+    Cette dispersion vaut pour les graines 0 à {_g - 1}, et d'autres graines peuvent la changer.
+
+    Un résultat publié doit donc donner plusieurs graines avec leur dispersion. Il doit dire comment le réseau a été
+    choisi, et noter ce réseau sur des épisodes qui n'ont pas servi au choix. Il doit enfin compter toutes les
+    interactions, évaluations comprises.
     """)
+    _sortie
     return
 
 
