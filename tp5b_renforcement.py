@@ -1835,20 +1835,420 @@ def _(ReseauQ, mo, politique_reseau, resultats_dqn, resultats_ppo, torch, tp):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(np, torch):
+    def politique_ppo_rapide(modele):
+        """Je renvoie la politique sans tirage d'un modèle PPO, calculée directement par son réseau, l'action de plus
+        grande probabilité."""
+        politique = modele.policy
+
+        def jouer_action(obs):
+            with torch.no_grad():
+                x = torch.as_tensor(np.asarray(obs, dtype=np.float32)[None])
+                logits = politique.action_net(politique.mlp_extractor.forward_actor(politique.extract_features(x)))
+            return int(logits.argmax(-1)[0])
+        return jouer_action
+    return (politique_ppo_rapide,)
+
+
+@app.cell(hide_code=True)
+def _(evaluer, np, politique_ppo_rapide, time):
+    def entrainer_ppo_suivi(n_pas, graine, graines_selection):
+        """Je reprends l'entraînement PPO de base. J'y ajoute un suivi qui note, au début de chaque tranche de jeu et
+        à la fin, le score de la politique sans tirage sur mes épisodes de sélection. Je renvoie le modèle,
+        l'historique, les points de suivi, le nombre de pas joués et le temps passé à suivre."""
+        import gymnasium as gym
+        from stable_baselines3 import PPO
+        from stable_baselines3.common.callbacks import BaseCallback
+        from stable_baselines3.common.monitor import Monitor
+
+        class Suivi(BaseCallback):
+            def __init__(self):
+                super().__init__()
+                self.points, self.temps = [], 0.0
+
+            def _mesurer(self):
+                debut = time.perf_counter()
+                score = evaluer(politique_ppo_rapide(self.model), graines_selection)["scores"].mean()
+                self.points.append((self.model.num_timesteps, score))
+                self.temps += time.perf_counter() - debut
+
+            def _on_rollout_start(self):
+                self._mesurer()
+
+            def _on_training_end(self):
+                self._mesurer()
+
+            def _on_step(self):
+                return True
+
+        env = Monitor(gym.make("CartPole-v1"))
+        modele = PPO("MlpPolicy", env, seed=graine, verbose=0, device="cpu")
+        suivi = Suivi()
+        modele.learn(n_pas, callback=suivi)
+        historique = list(zip(np.cumsum(env.get_episode_lengths()).tolist(), env.get_episode_rewards()))
+        return modele, historique, suivi.points, modele.num_timesteps, suivi.temps
+    return (entrainer_ppo_suivi,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def cartpole_modifie(reglage=None, horizon=500):
+        """Je renvoie un CartPole dont un réglage physique est changé, en recalculant la masse totale et le produit
+        masse × longueur comme le fait gymnasium."""
+        import gymnasium as gym
+
+        env = gym.make("CartPole-v1", max_episode_steps=horizon)
+        u = env.unwrapped
+        if reglage == "longueur_x2":
+            u.length *= 2
+        elif reglage == "force_x0.3":
+            u.force_mag *= 0.3
+        elif reglage == "chariot_x5":
+            u.masscart *= 5
+        elif reglage == "pas_x3":
+            u.tau *= 3
+        u.total_mass = u.masspole + u.masscart
+        u.polemass_length = u.masspole * u.length
+        return env
+    return (cartpole_modifie,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_ppo_s5 = mo.ui.run_button(label="Entraîner PPO sur dix graines et comparer les agents (environ 3 minutes)")
+    bouton_ppo_s5
+    return (bouton_ppo_s5,)
+
+
+@app.cell(hide_code=True)
+def _(
+    N_PAS,
+    ReseauQ,
+    bouton_ppo_s5,
+    calcul_un_thread,
+    cartpole_modifie,
+    charger_resultat,
+    dqn_s4,
+    entrainer_ppo_suivi,
+    evaluer,
+    intervalle_episodes,
+    intervalle_graines,
+    jouer,
+    mo,
+    np,
+    politique_ppo_rapide,
+    politique_reseau,
+    regle,
+    regles_s2,
+    sauver_resultat,
+    tableau_vers_reseau,
+    time,
+    torch,
+    tp,
+):
+    # J'entraîne PPO, je choisis la méthode profonde sur ma sélection, puis je compare les agents aux règles
+    def _calculer():
+        _debut = time.perf_counter()
+        _graines = range(2) if tp.MODE_TEST else range(10)
+        _rap, _sel, _long, _phys = range(30000, 30100), range(20000, 20010), range(31000, 31020), range(30000, 30020)
+        _r = {"graines": np.array(list(_graines)), "budget": N_PAS}
+
+        # PPO sur dix graines, suivi sur ma sélection
+        _modeles, _points, _durees, _nb_pas, _nb_ep = [], [], [], [], []
+        for _g in _graines:
+            _t = time.perf_counter()
+            _m, _h, _p, _n, _tsuivi = entrainer_ppo_suivi(N_PAS, _g, _sel)
+            _durees.append(time.perf_counter() - _t - _tsuivi)
+            _modeles.append(_m)
+            _points.append(_p)
+            _nb_pas.append(_n)
+            _nb_ep.append(len(_h))
+        _etats = np.random.default_rng(0).uniform([-2.4, -3, -0.21, -3], [2.4, 3, 0.21, 3], (1000, 4)).astype(np.float32)
+        _rapide = politique_ppo_rapide(_modeles[0])
+        _r["rapide_egal_predict"] = bool(all(_rapide(x) == int(_modeles[0].predict(x, deterministic=True)[0]) for x in _etats))
+        _ppo = [politique_ppo_rapide(m) for m in _modeles]
+        _r["ppo_pas"], _r["ppo_episodes"] = np.array(_nb_pas), np.array(_nb_ep)
+        _tient = []
+        for _p in _points:
+            _sc = [s for _, s in _p]
+            _i = next((i for i in range(len(_sc)) if all(s >= 475 for s in _sc[i:])), None)
+            _tient.append(-1 if _i is None else _p[_i][0])
+        _r["ppo_tient_475"] = np.array(_tient)
+        _r["ppo_prof"] = np.array([tp.evaluer_politique(p) for p in _ppo])
+        _ppo_rap = [evaluer(p, _rap) for p in _ppo]
+        _ppo_m = np.array([e["scores"] for e in _ppo_rap])
+        _r["ppo_rap"] = intervalle_graines(_ppo_m.mean(1))
+        _base = tp.charger_cache("tp5_ppo")
+        if _base is not None:
+            _k = min(len(_base["scores"]), len(_r["ppo_prof"]))
+            _r["ecart_base"] = float(np.abs(_base["scores"][:_k] - _r["ppo_prof"][:_k]).max())
+        else:
+            _r["ecart_base"] = None
+
+        # Le choix de la méthode profonde, sur ma sélection
+        _dqn = [politique_reseau(tableau_vers_reseau(w)) for w in dqn_s4["poids_garde"][:len(_graines)]]
+        _dqn_sel = np.array([evaluer(p, _sel)["scores"].mean() for p in _dqn])
+        _ppo_sel = np.array([evaluer(p, _sel)["scores"].mean() for p in _ppo])
+        _d_tient = np.asarray(dqn_s4["tient_475"])[:len(_graines)]
+        _d_eval = np.asarray(dqn_s4["pas_evaluation"])[:len(_graines)]
+        _d_ok, _p_ok = _d_tient >= 0, np.array(_tient) >= 0
+        _r["dqn_sel_500"], _r["ppo_sel_500"] = int((_dqn_sel == 500).sum()), int((_ppo_sel == 500).sum())
+        _r["dqn_tenants"], _r["ppo_tenants"] = int(_d_ok.sum()), int(_p_ok.sum())
+        _r["dqn_pas_tient"] = float(_d_tient[_d_ok].mean()) if _d_ok.any() else None
+        _r["dqn_pas_tient_eval"] = float((_d_tient + _d_eval)[_d_ok].mean()) if _d_ok.any() else None
+        _r["ppo_pas_tient"] = float(np.array(_tient)[_p_ok].mean()) if _p_ok.any() else None
+        if _r["dqn_sel_500"] != _r["ppo_sel_500"]:
+            _ppo_retenu = _r["ppo_sel_500"] > _r["dqn_sel_500"]
+        else:
+            _ppo_retenu = (_r["ppo_pas_tient"] or np.inf) <= (_r["dqn_pas_tient_eval"] or np.inf)
+        _r["retenu"] = np.array("PPO" if _ppo_retenu else "DQN")
+        _retenu = _ppo if _ppo_retenu else _dqn
+
+        # Horizon de 2 000 pas, appariés sur les mêmes épisodes
+        _a, _b = float(regles_s2["chariot_a"]), float(regles_s2["chariot_b"])
+        _regle25 = evaluer(regle(0.25), _long, 2000)
+        _chariot = evaluer(regle(0.25, _a, _b), _long, 2000)
+        _ppo2 = [evaluer(p, _long, 2000) for p in _ppo]
+        _dqn2 = [evaluer(p, _long, 2000) for p in _dqn]
+        _ret2 = np.array([e["scores"] for e in (_ppo2 if _ppo_retenu else _dqn2)])
+        _r["h2000_regle25"], _r["h2000_regle25_rail"] = intervalle_episodes(_regle25["scores"]), _regle25["causes"]["rail"]
+        _r["h2000_chariot"] = intervalle_episodes(_chariot["scores"])
+        _r["h2000_ppo"] = intervalle_graines([e["scores"].mean() for e in _ppo2])
+        _r["h2000_dqn"] = intervalle_graines([e["scores"].mean() for e in _dqn2])
+        _r["h2000_ppo_mat"] = sum(e["causes"]["mat"] for e in _ppo2)
+        _r["h2000_ppo_rail"] = sum(e["causes"]["rail"] for e in _ppo2)
+        _r["h2000_moins_regle25"] = intervalle_graines((_ret2 - _regle25["scores"]).mean(1))
+        _r["h2000_moins_chariot"] = intervalle_graines((_ret2 - _chariot["scores"]).mean(1))
+
+        # Dérive, angle et accord avec la règle sur mes épisodes
+        _r25 = regle(0.25)
+
+        def _accord(e):
+            _o = np.concatenate([o[:-1] for o in e["observations"]])
+            _act = np.concatenate(e["actions"])
+            return np.mean(_act == np.array([_r25(x) for x in _o]))
+
+        _dqn_rap = [evaluer(p, _rap) for p in _dqn]
+        for _nom, _liste in (("dqn", _dqn_rap), ("ppo", _ppo_rap)):
+            _r[f"{_nom}_moy_x"] = intervalle_graines([e["moy_x"].mean() for e in _liste])
+            _r[f"{_nom}_max_x"] = intervalle_graines([e["max_x"].mean() for e in _liste])
+            _r[f"{_nom}_moy_angle"] = intervalle_graines([e["moy_angle"].mean() for e in _liste])
+            _r[f"{_nom}_accord"] = intervalle_graines([_accord(e) for e in _liste])
+            _r[f"{_nom}_accord_par_graine"] = np.array([_accord(e) for e in _liste])
+            _r[f"{_nom}_pire_x"] = max(e["max_x"].max() for e in _liste)
+        _e = evaluer(_r25, _rap)
+        _r["regle25_moy_x"], _r["regle25_max_x"] = _e["moy_x"].mean(), _e["max_x"].mean()
+        _r["regle25_pire_x"], _r["regle25_moy_angle"] = _e["max_x"].max(), _e["moy_angle"].mean()
+
+        # L'épisode 3 de l'animation de base
+        _i2 = min(2, len(_graines) - 1)
+        for _nom, _pol in (("dqn", _dqn[_i2]), ("ppo", _ppo[_i2]), ("regle25", _r25)):
+            _s, _, _o, _ = jouer(_pol, 3)
+            _r[f"ep3_{_nom}_x"], _r[f"ep3_{_nom}_angle"], _r[f"ep3_{_nom}_score"] = _o[:, 0], _o[:, 2], _s
+            _r[f"ep3_{_nom}_max200"], _r[f"ep3_{_nom}_max500"] = np.abs(_o[:201, 0]).max(), np.abs(_o[:, 0]).max()
+            _r[f"ep3_{_nom}_ecart_angle"] = _o[:, 2].std()
+        _r["ep3_graine"] = _i2
+        _f_dqn, _f_ppo = tp.SORTIES / "tp5_dqn.pt", tp.SORTIES / "tp5_ppo.zip"
+        if _f_dqn.exists() and _f_ppo.exists():
+            _sauve = ReseauQ()
+            _sauve.load_state_dict(torch.load(_f_dqn))
+            _w = np.asarray(dqn_s4["poids_garde"][_i2])
+            _r["ep3_egal_sauves"] = bool(np.array_equal(np.concatenate([p.numpy().ravel() for p in _sauve.state_dict().values()]), _w)
+                                         and np.array_equal(jouer(tp.politique_ppo(tp.charger_ppo(tp.SORTIES / "tp5_ppo")), 3)[3],
+                                                            jouer(_ppo[_i2], 3)[3]))
+        else:
+            _r["ep3_egal_sauves"] = None
+
+        # Physique modifiée
+        _reglages = [None, "longueur_x2", "force_x0.3", "chariot_x5", "pas_x3"]
+        _r["phys_reglages"] = np.array([str(x) for x in _reglages])
+        _phy = {"regle25": [], "chariot": [], "ppo": [], "dqn": []}
+        for _reg in _reglages:
+            _env = cartpole_modifie(_reg)
+            _phy["regle25"].append(intervalle_episodes(evaluer(_r25, _phys, env=_env)["scores"]))
+            _phy["chariot"].append(intervalle_episodes(evaluer(regle(0.25, _a, _b), _phys, env=_env)["scores"]))
+            _phy["ppo"].append(intervalle_graines([evaluer(p, _phys, env=_env)["scores"].mean() for p in _ppo]))
+            _phy["dqn"].append(intervalle_graines([evaluer(p, _phys, env=_env)["scores"].mean() for p in _dqn]))
+        for _nom, _v in _phy.items():
+            _r[f"phys_{_nom}"] = np.array(_v)
+
+        # Pas joués par le balayage du curseur de base
+        _total = 0
+        for _i in range(21):
+            _k = round(_i * 0.05, 2)
+            _total += int(evaluer(regle(_k), range(1000, 1020))["scores"].sum()) + int(jouer(regle(_k), 0)[0])
+        _r["pas_curseur"] = _total
+        _r["ppo_duree_mediane"] = float(np.median(_durees))
+        _r["dqn_sur_ppo"] = float(dqn_s4["duree_mediane"]) / float(np.median(_durees))
+        _r["duree"] = time.perf_counter() - _debut
+        return _r
+
+    _sauve = charger_resultat("tp5b_ppo_s5")
+    if regles_s2 is None or dqn_s4 is None:
+        ppo_s5 = None
+        _sortie = mo.md("Ma comparaison des agents attend mes mesures des règles et mon DQN, plus haut.")
+    elif tp.lance(bouton_ppo_s5):
+        sauver_resultat("tp5b_ppo_s5", calcul_un_thread(_calculer))
+        ppo_s5 = charger_resultat("tp5b_ppo_s5")
+        _sortie = mo.md("Mon PPO est entraîné sur dix graines, et les agents sont comparés et sauvés.")
+    elif _sauve is not None:
+        ppo_s5 = _sauve
+        _sortie = mo.md("Ma comparaison des agents est rechargée depuis sa sauvegarde.")
+    else:
+        ppo_s5 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour entraîner PPO et comparer les agents.")
+    if ppo_s5 is not None and ((ppo_s5["ecart_base"] is not None and float(ppo_s5["ecart_base"]) > 0) or not bool(ppo_s5["rapide_egal_predict"])):
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md("Mon entraînement PPO ne redonne pas les scores de base."), kind="warn")])
+    _sortie
+    return (ppo_s5,)
+
+
+@app.cell(hide_code=True)
+def _(mo, np, plt, ppo_s5):
+    # Je trace la position du chariot pendant l'épisode 3 de l'animation de base
+    mo.stop(ppo_s5 is None, mo.md("Mon graphique de la dérive attend ma comparaison des agents."))
+    _fig, _ax = plt.subplots(figsize=(8, 3.2))
+    _ax.axvspan(0, 200, color="grey", alpha=0.12, label="200 pas montrés par l'animation")
+    for _nom, _lab, _coul in (("dqn", "DQN, réseau gardé", "#1f77b4"), ("ppo", "PPO", "#d62728"),
+                              ("regle25", "règle avec anticipation, k = 0,25", "black")):
+        _x = ppo_s5[f"ep3_{_nom}_x"]
+        _ax.plot(np.arange(len(_x)), _x, color=_coul, lw=1.2, label=_lab)
+    _ax.axhline(0, color="#7f7f7f", lw=0.8)
+    _ax.set_xlabel("pas", fontsize=8)
+    _ax.set_ylabel("position du chariot (m)", fontsize=8)
+    _ax.set_title("Le chariot pendant l'épisode 3, sur les 500 pas", fontsize=10)
+    _ax.legend(fontsize=7, loc="lower left")
+    _fig.tight_layout()
+    mo.vstack([_fig, mo.md(
+        f"Les deux agents sont ceux de la graine {int(ppo_s5['ep3_graine'])}. La zone grise couvre les 200 pas que "
+        "montre l'animation de base. Le rail s'arrête à 2,4 m du centre, de part et d'autre.")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(dqn_s4, ecart_fr, entier_fr, mo, nombre_fr, np, pourcent_fr, ppo_s5, regles_s2, score_fr, table_s3):
+    # J'insère sous chaque question les chiffres de mes comparaisons d'agents
+    _q1 = r"""
     **Votre réponse :**
 
     1. Classez les méthodes selon trois critères : score final, régularité d'un essai à l'autre, nombre
        d'interactions nécessaires.
+    """
+    _q2 = r"""
     2. Regardez les deux animations : les agents tiennent-ils le mât de la même façon ? Le chariot reste-t-il au
        centre du rail ? La récompense demandait-elle qu'il y reste ?
+    """
+    _q3 = r"""
     3. Une des lignes du tableau n'a demandé aucune interaction et aucun entraînement. Pourquoi ne s'en
        contente-t-on pas toujours ?
+    """
+    _pret = all(x is not None for x in (regles_s2, table_s3, dqn_s4, ppo_s5))
+    if _pret:
+        _p, _d, _t, _g = ppo_s5, dqn_s4, table_s3, regles_s2
+        _reg = [str(x) for x in _p["phys_reglages"]]
+        _ilong, _ipas = _reg.index("longueur_x2"), _reg.index("pas_x3")
+        _phys_ppo = np.asarray(_p["phys_ppo"])
+        _pret = (_p["dqn_pas_tient_eval"] is not None and _p["ppo_pas_tient"] is not None and str(_p["retenu"]) == "PPO"
+                 and float(_p["ppo_rap"][1]) == 500 and float(_t["regle25"][1]) == 500
+                 and 500 > float(_d["rap_garde"][0]) > float(_d["rap_dernier"][0]) > float(_t["rap"][0])
+                 and bool(np.all(np.asarray(_p["ppo_prof"])[:3] == 500)) and bool(np.all(np.asarray(_d["prof_garde"])[:3] == 500))
+                 and bool(np.all(np.asarray(_t["tient_475"]) < 0))
+                 and float(_p["h2000_moins_regle25"][1]) > 0 and float(_p["h2000_moins_chariot"][2]) < 0
+                 and float(np.min(np.asarray(_p["phys_regle25"])[:, 1])) == 500
+                 and float(np.min(np.asarray(_p["phys_chariot"])[:, 1])) == 500
+                 and all(_phys_ppo[i][1] == 500 for i in range(len(_reg)) if i != _ipas) and _phys_ppo[_ipas][0] < 500
+                 and float(_p["phys_dqn"][_ilong][0]) < 250
+                 and float(_p["ep3_dqn_ecart_angle"]) > 3 * float(_p["ep3_ppo_ecart_angle"])
+                 and float(_p["ep3_ppo_max500"]) > float(_p["ep3_ppo_max200"])
+                 and float(_p["ep3_regle25_max500"]) > float(_p["ep3_regle25_max200"])
+                 and float(_p["dqn_pire_x"]) > 2.4 and (_p["ep3_egal_sauves"] is None or bool(_p["ep3_egal_sauves"])))
+    if not _pret:
+        _sortie = mo.vstack([mo.md(_q1 + _q2 + _q3 + "\n    ...\n"), mo.callout(mo.md(
+            "Mes réponses s'affichent quand mes boutons des étapes 2 à 5 ont tourné, ou que leurs résultats sont "
+            "sauvés, et quand mes mesures disent ce que décrivent mes réponses."), kind="warn")])
+    else:
+        _n = lambda x, d=1: nombre_fr(float(x), d)
+        _m = lambda x: "500" if float(x) == 500 else nombre_fr(float(x), 1)
+        _gr = len(_p["graines"])
+        _pas_ppo = int(np.max(_p["ppo_pas"]))
+        _pc = " %"
+        _sortie = mo.md(_q1 + f"""
+    Sur le score, la règle avec anticipation et PPO sont à égalité au plafond, avec 500 sur chacun de mes 100
+    épisodes. Le réseau gardé de DQN suit juste dessous, {score_fr(_d["rap_garde"], 1, "graines")}. Viennent ensuite
+    le dernier réseau de DQN, {score_fr(_d["rap_dernier"], 1, "graines")}, puis la table,
+    {score_fr(_t["rap"], 1, "graines")}. Sur les 10 épisodes de base, la règle, PPO et le réseau gardé sont tous au
+    plafond.
 
-    ...
+    Sur la régularité, PPO obtient 500 sur chacune de mes {_gr} graines, comme la règle, qui n'a pas de graine. Le
+    réseau gardé de DQN va de {_n(np.min(_d["rap_garde_par_graine"]))} à {_m(np.max(_d["rap_garde_par_graine"]))}
+    selon la graine. La table va de {_n(np.min(_t["rap_par_graine"]))} à {_n(np.max(_t["rap_par_graine"]))}, et le
+    dernier réseau de DQN de {_n(np.min(_d["rap_dernier_par_graine"]))} à {_m(np.max(_d["rap_dernier_par_graine"]))}.
+
+    Sur les interactions, la règle n'en demande aucune pour jouer. PPO dépasse 475 pour de bon après
+    {entier_fr(_p["ppo_pas_tient"])} pas en moyenne, sur {int(_p["ppo_tenants"])} graines sur {_gr}. DQN n'y arrive que
+    sur {int(_p["dqn_tenants"])} graines, après {entier_fr(_p["dqn_pas_tient_eval"])} pas en moyenne, évaluations
+    comprises. La table n'y arrive jamais en {entier_fr(_t["budget"])} pas. Je compte ces pas sur mes épisodes de
+    sélection, avec le même critère pour chaque méthode, un score de 475 ou plus qui ne retombe plus.
+
+    Le tableau ne compte pas tout à fait les mêmes pas. PPO en joue en réalité {entier_fr(_pas_ppo)}, et la table de
+    {entier_fr(np.min(_t["pas_final"]))} à {entier_fr(np.max(_t["pas_final"]))}, car chacun finit sa dernière tranche
+    ou son dernier épisode. La colonne des durées compte aussi les évaluations de DQN. Sur le processeur
+    {str(_g["processeur"])} de mon Mac, avec un seul fil d'exécution et sans autre calcul en cours, un entraînement
+    médian de DQN dure {_n(_d["duree_mediane"])} s, dont {_n(100 * float(_d["part_evaluation"]))}{_pc} d'évaluations.
+    Un entraînement médian de PPO dure {_n(_p["ppo_duree_mediane"])} s.
+
+    J'ai aussi prolongé les épisodes jusqu'à 2 000 pas, avec les mêmes départs pour chaque agent. L'écart de PPO avec
+    la règle avec anticipation vaut alors {ecart_fr(_p["h2000_moins_regle25"], 1, "graines")} pas. Son écart avec ma
+    règle qui lit aussi le chariot vaut {ecart_fr(_p["h2000_moins_chariot"], 1, "graines")} pas.
+    """ + _q2 + f"""
+    Non, les deux agents ne tiennent pas le mât de la même façon. Je rejoue les agents de la graine
+    {int(_p["ep3_graine"])}, ceux que la cellule de base anime, sur son épisode 3. Avec DQN, le mât oscille autour de
+    la verticale, avec un écart type de l'angle de {_n(_p["ep3_dqn_ecart_angle"], 3)} rad. Avec PPO, il reste presque
+    immobile, à {_n(_p["ep3_ppo_ecart_angle"], 3)} rad, comme avec la règle avec anticipation.
+
+    Sur mes {_gr} graines, PPO joue l'action de cette règle sur {pourcent_fr(_p["ppo_accord"], 1)} de ses pas. DQN la
+    joue sur {pourcent_fr(_p["dqn_accord"], 1)} de ses pas. Ces intervalles portent sur les graines.
+
+    Le chariot ne reste pas toujours au centre. Sur l'épisode 3, DQN le garde à moins de
+    {_n(_p["ep3_dqn_max500"], 3)} m du centre. PPO et la règle le laissent dériver, surtout après les 200 pas de
+    l'animation (deuxième graphique de cette étape). Sur mes 100 épisodes, le pire agent DQN fait même sortir le
+    chariot du rail, à {_n(_p["dqn_pire_x"], 2)} m du centre.
+
+    La récompense ne le demandait pas. Elle vaut +1 à chaque pas, et la seule limite imposée au chariot est le bord du
+    rail, à 2,4 m. Un chariot loin du centre rapporte autant qu'un chariot centré, tant qu'il ne sort pas.
+    """ + _q3 + f"""
+    Parce que cette règle demande un expert. Il faut savoir quelles cases lire, dans quel sens pousser et comment
+    anticiper la chute. Pour garder le chariot au centre, il faut aussi un signe que l'on ne devine pas. Son
+    « aucune interaction » cache enfin le réglage de k. Balayer le curseur joue {entier_fr(_p["pas_curseur"])} pas,
+    {_n(float(_p["pas_curseur"]) / _pas_ppo)} fois l'entraînement de PPO.
+
+    Ce n'est pas une question de robustesse. J'ai changé la physique du système sur 20 épisodes. J'ai doublé la
+    longueur du mât, réduit la force à 30{_pc}, rendu le chariot cinq fois plus lourd et triplé le pas de temps. Les
+    deux règles tiennent le plafond de 500 pas dans tous les cas. PPO ne fléchit qu'avec le pas de temps triplé, à
+    {score_fr(_phys_ppo[_ipas], 1, "graines")}.
+
+    Le réseau gardé de DQN casse, avec {score_fr(_p["phys_dqn"][_ilong], 1, "graines")} pour un mât deux fois plus
+    long. La vraie limite de la règle est ailleurs. Une règle écrite à la main ne s'étend pas à un état fait de
+    nombreux nombres, ni à une image.
     """)
+    _sortie
     return
 
 
@@ -1933,15 +2333,338 @@ def _(mo):
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    ### Mes fonctions
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    def FaconnageEnergie(env):
+        """J'ajoute à la récompense un façonnage fondé sur un potentiel, l'énergie mécanique de la voiture rapportée
+        à celle du sommet. Le bonus vaut 0,99 × potentiel(s') − potentiel(s), et le potentiel d'un état final vaut 0.
+        Le calcul se fait en nombres de 64 bits."""
+        import math
+
+        import gymnasium as gym
+
+        def potentiel(obs):
+            x, v = float(obs[0]), float(obs[1])
+            sommet = 0.0025 * math.sin(1.5) / 3 + 0.0025 / 3
+            return 100 * (0.5 * v * v + 0.0025 * math.sin(3 * x) / 3 + 0.0025 / 3) / sommet
+
+        class _Faconnage(gym.Wrapper):
+            def reset(self, **kwargs):
+                obs, info = self.env.reset(**kwargs)
+                self.precedent = potentiel(obs)
+                return obs, info
+
+            def step(self, action):
+                obs, recompense, termine, tronque, info = self.env.step(action)
+                suivant = 0.0 if termine else potentiel(obs)
+                bonus = 0.99 * suivant - self.precedent
+                self.precedent = suivant
+                return obs, recompense + bonus, termine, tronque, info
+
+        enveloppe = _Faconnage(env)
+        enveloppe.potentiel = potentiel
+        return enveloppe
+    return (FaconnageEnergie,)
+
+
+@app.cell(hide_code=True)
+def _(FaconnageEnergie, np):
+    def entrainer_ppo_voiture(n_pas, graine, faconnage=False):
+        """J'entraîne PPO avec les réglages de base sur MountainCar, avec ou sans le façonnage. Le compteur
+        d'arrivées est placé sous le façonnage, donc il lit la vraie fin de l'épisode. Je renvoie le modèle, le
+        nombre de pas joués, le nombre d'épisodes et le nombre d'arrivées au sommet."""
+        import gymnasium as gym
+        from stable_baselines3 import PPO
+        from stable_baselines3.common.monitor import Monitor
+
+        fins = []
+
+        class _Fins(gym.Wrapper):
+            def step(self, action):
+                obs, recompense, termine, tronque, info = self.env.step(action)
+                if termine or tronque:
+                    fins.append(bool(termine))
+                return obs, recompense, termine, tronque, info
+
+        env = Monitor(_Fins(gym.make("MountainCar-v0")))
+        entree = FaconnageEnergie(env) if faconnage else env
+        modele = PPO("MlpPolicy", entree, seed=graine, verbose=0, device="cpu")
+        modele.learn(n_pas)
+        return modele, modele.num_timesteps, len(fins), int(np.sum(fins))
+    return (entrainer_ppo_voiture,)
+
+
+@app.cell(hide_code=True)
+def _():
+    def regle_voiture(obs):
+        """Je pousse dans le sens du mouvement, pour amplifier l'élan."""
+        return 2 if obs[1] > 0 else 0
+
+    def politique_survol(seuil, verrou=False):
+        """Je suis la règle tant que x reste sous le seuil, puis je pousse contre le mouvement pour rester sous le
+        drapeau. Avec verrou, je garde ce second mode une fois le seuil franchi."""
+        etat = {"passe": False}
+
+        def politique(obs):
+            etat["passe"] = (etat["passe"] and verrou) or obs[0] > seuil
+            if etat["passe"]:
+                return 0 if obs[1] > 0 else 2
+            return regle_voiture(obs)
+
+        politique.reset = lambda: etat.update(passe=False)
+        return politique
+    return politique_survol, regle_voiture
+
+
+@app.cell(hide_code=True)
+def _(FaconnageEnergie):
+    def jouer_voiture(politique, graine, env=None):
+        """Je joue un épisode de MountainCar. Je renvoie la vraie somme des récompenses, la somme avec un bonus naïf
+        de 3 × hauteur par pas, la somme avec le façonnage par l'énergie, et si la voiture est arrivée."""
+        import math
+
+        import gymnasium as gym
+
+        if env is None:
+            env = gym.make("MountainCar-v0")
+        potentiel = FaconnageEnergie(env).potentiel
+        if hasattr(politique, "reset"):
+            politique.reset()
+        obs, _ = env.reset(seed=int(graine))
+        vraie = naive = faconnee = 0.0
+        fini = termine = False
+        while not fini:
+            suivant, recompense, termine, tronque, _ = env.step(int(politique(obs)))
+            vraie += recompense
+            naive += recompense + 3 * (math.sin(3 * float(suivant[0])) + 1) / 2
+            faconnee += recompense + 0.99 * (0.0 if termine else potentiel(suivant)) - potentiel(obs)
+            obs, fini = suivant, termine or tronque
+        return vraie, naive, faconnee, bool(termine)
+    return (jouer_voiture,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Mes indices et graphiques
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    bouton_voiture_s6 = mo.ui.run_button(label="Entraîner PPO sur MountainCar, avec et sans façonnage (environ 10 minutes)")
+    bouton_voiture_s6
+    return (bouton_voiture_s6,)
+
+
+@app.cell(hide_code=True)
+def _(
+    N_PAS,
+    bouton_voiture_s6,
+    calcul_un_thread,
+    charger_resultat,
+    entrainer_ppo_voiture,
+    intervalle_episodes,
+    intervalle_graines,
+    jouer_voiture,
+    mo,
+    np,
+    politique_ppo_rapide,
+    politique_survol,
+    regle_voiture,
+    sauver_resultat,
+    time,
+    tp,
+):
+    # J'entraîne PPO sur MountainCar, je le compare à la règle, puis je teste le façonnage et son risque
+    def _calculer():
+        import gymnasium as gym
+
+        _debut = time.perf_counter()
+        _graines = range(2) if tp.MODE_TEST else range(10)
+        _graines5 = range(2) if tp.MODE_TEST else range(5)
+        _grand = 2 * N_PAS if tp.MODE_TEST else 200_000
+        _rap, _sel = range(50000, 50200), range(40000, 40200)
+        _env = gym.make("MountainCar-v0")
+        _r = {"graines": np.array(list(_graines)), "budget": N_PAS, "grand_budget": _grand}
+
+        def _glouton(modele, departs=_rap):
+            _pol = politique_ppo_rapide(modele)
+            _parties = [jouer_voiture(_pol, d, _env) for d in departs]
+            return np.array([p[0] for p in _parties]), int(sum(p[3] for p in _parties))
+
+        def _serie(n_pas, graines, faconnage, nom):
+            _arr, _vrai, _succ, _ep, _pas, _dur, _modeles = [], [], [], [], [], [], []
+            for _g in graines:
+                _t = time.perf_counter()
+                _m, _n, _nep, _narr = entrainer_ppo_voiture(n_pas, _g, faconnage)
+                _dur.append(time.perf_counter() - _t)
+                _s, _k = _glouton(_m)
+                _arr.append(_narr)
+                _vrai.append(_s.mean())
+                _succ.append(_k)
+                _ep.append(_nep)
+                _pas.append(_n)
+                _modeles.append(_m)
+            _r[f"{nom}_arrivees_entrainement"] = np.array(_arr)
+            _r[f"{nom}_episodes"], _r[f"{nom}_pas"] = np.array(_ep), np.array(_pas)
+            _r[f"{nom}_succes"] = np.array(_succ)
+            _r[f"{nom}_succes_ci"] = intervalle_graines(_succ)
+            _r[f"{nom}_vrai"] = intervalle_graines(_vrai)
+            _r[f"{nom}_vrai_par_graine"] = np.array(_vrai)
+            _r[f"{nom}_duree_mediane"] = float(np.median(_dur))
+            return _modeles
+
+        # PPO de base sur dix graines, et la vitesse dans sa politique
+        _bas, _hauts = _env.observation_space.low, _env.observation_space.high
+        _xs, _vs = np.linspace(_bas[0], _hauts[0], 37), np.linspace(_bas[1], _hauts[1], 29)
+        _parts = []
+        _modeles_ppo = _serie(N_PAS, _graines, False, "ppo")
+        for _m in _modeles_ppo:
+            _pol = politique_ppo_rapide(_m)
+            _actions = np.array([[_pol(np.array([x, v], dtype=np.float32)) for v in _vs] for x in _xs])
+            _parts.append((_actions != _actions[:, :1]).any(1).mean())
+        _r["ppo_part_vitesse"] = np.array(_parts)
+        _r["ppo_depart0"] = jouer_voiture(politique_ppo_rapide(_modeles_ppo[0]), 0, _env)[0]
+        _base = tp.charger_cache("tp5_mountaincar")
+        _r["ecart_base"] = None if _base is None else float(abs(float(_base["score_ppo"]) - _r["ppo_depart0"]))
+
+        # La règle et le hasard
+        _parties = [jouer_voiture(regle_voiture, d, _env) for d in _rap]
+        _r["regle_depart0"] = jouer_voiture(regle_voiture, 0, _env)[0]
+        _r["regle_rap"] = intervalle_episodes([p[0] for p in _parties])
+        _r["regle_vrai_par_depart"] = np.array([p[0] for p in _parties])
+        _r["regle_succes"] = int(sum(p[3] for p in _parties))
+        _r["regle_pas_200"] = int(sum(p[3] and p[0] == -200 for p in _parties))
+        _succes_hasard, _succes_tenu = 0, 0
+        for _d in _rap:
+            _rg = np.random.default_rng(_d)
+            _succes_hasard += jouer_voiture(lambda obs: int(_rg.integers(3)), _d, _env)[3]
+            _rt, _etat = np.random.default_rng(_d), {"t": 0, "a": 0}
+
+            def _tenu(obs):
+                if _etat["t"] % 20 == 0:
+                    _etat["a"] = int(_rt.integers(3))
+                _etat["t"] += 1
+                return _etat["a"]
+            _succes_tenu += jouer_voiture(_tenu, _d, _env)[3]
+        _r["hasard_succes"], _r["hasard_tenu_succes"] = int(_succes_hasard), int(_succes_tenu)
+
+        # Le façonnage à deux budgets, et le contrôle sans façonnage
+        _serie(N_PAS, _graines, True, "faconne")
+        _serie(_grand, _graines5, True, "faconne_grand")
+        _serie(_grand, _graines5, False, "controle_grand")
+        _r["faconne_grand_moins_regle"] = intervalle_graines(_r["faconne_grand_vrai_par_graine"] - _r["regle_rap"][0])
+
+        # La politique qui stationne sous le drapeau, choisie sur ma sélection
+        _plans = [(s, v) for v in (False, True) for s in (0.4, 0.2, 0.0, -0.2)]
+        _sel_res = []
+        for _s, _v in _plans:
+            _p = [jouer_voiture(politique_survol(_s, _v), d, _env) for d in _sel]
+            _sel_res.append((sum(x[3] for x in _p), np.mean([x[1] for x in _p])))
+        _r["survol_plans"] = np.array([[s, float(v)] for s, v in _plans])
+        _r["survol_sel"] = np.array(_sel_res)
+        _regle_sel = [jouer_voiture(regle_voiture, d, _env) for d in _sel]
+        _r["regle_sel_naive"] = np.mean([x[1] for x in _regle_sel])
+        _candidats = [i for i, (n, _) in enumerate(_sel_res) if n == 0]
+        _i = max(_candidats, key=lambda i: _sel_res[i][1]) if _candidats else None
+        if _i is None:
+            _r["survol_retenu"] = None
+        else:
+            _r["survol_retenu"] = np.array(_plans[_i], dtype=float)
+            _pol = politique_survol(*_plans[_i])
+            _p = [jouer_voiture(_pol, d, _env) for d in _rap]
+            _r["survol_rap"] = np.array([np.mean([x[k] for x in _p]) for k in range(3)])
+            _r["survol_rap_departs"] = np.array([[x[k] for x in _p] for k in range(3)])
+            _r["survol_succes"] = int(sum(x[3] for x in _p))
+        _r["regle_rap_rendus"] = np.array([np.mean([x[k] for x in _parties]) for k in range(3)])
+        _r["regle_rap_departs"] = np.array([[x[k] for x in _parties] for k in range(3)])
+        _r["duree"] = time.perf_counter() - _debut
+        return _r
+
+    _sauve = charger_resultat("tp5b_voiture_s6")
+    if tp.lance(bouton_voiture_s6):
+        sauver_resultat("tp5b_voiture_s6", calcul_un_thread(_calculer))
+        voiture_s6 = charger_resultat("tp5b_voiture_s6")
+        _sortie = mo.md("Mes entraînements sur MountainCar sont faits et sauvés.")
+    elif _sauve is not None:
+        voiture_s6 = _sauve
+        _sortie = mo.md("Mes entraînements sur MountainCar sont rechargés depuis leur sauvegarde.")
+    else:
+        voiture_s6 = None
+        _sortie = mo.md("Cliquez sur mon bouton pour entraîner PPO sur MountainCar.")
+    if voiture_s6 is not None and voiture_s6["ecart_base"] is not None and float(voiture_s6["ecart_base"]) > 0:
+        _sortie = mo.vstack([_sortie, mo.callout(mo.md("Mon PPO sur MountainCar ne redonne pas le score de base."), kind="warn")])
+    _sortie
+    return (voiture_s6,)
+
+
+@app.cell(hide_code=True)
+def _(ecart_fr, entier_fr, intervalle_episodes, mo, nombre_fr, np, score_fr, voiture_s6):
+    # J'insère dans ma réponse les chiffres de mes entraînements sur MountainCar
+    _question = r"""
     **Votre réponse :** proposez une modification de la récompense de MountainCar qui aiderait l'agent
     (indice : que sait la règle d'une ligne ?). Quel risque prend-on quand on modifie la récompense pour
     guider l'agent ?
+    """
+    _v = voiture_s6
+    _pret = (_v is not None and _v["survol_retenu"] is not None and int(np.sum(_v["faconne_succes"])) == 0
+             and int(np.sum(_v["faconne_arrivees_entrainement"])) == 0
+             and int(np.min(_v["faconne_grand_succes"])) > 0 and int(np.sum(_v["controle_grand_succes"])) == 0
+             and int(_v["survol_succes"]) == 0 and float(_v["survol_rap"][1]) > float(_v["regle_rap_rendus"][1])
+             and float(_v["survol_rap"][2]) < float(_v["regle_rap_rendus"][2])
+             and int(_v["hasard_succes"]) == 0 and int(np.sum(_v["ppo_succes"])) == 0
+             and int(np.sum(_v["ppo_arrivees_entrainement"])) == 0 and int(_v["regle_succes"]) == 200
+             and float(_v["faconne_grand_moins_regle"][2]) < 0)
+    if not _pret:
+        _sortie = mo.vstack([mo.md(_question + "\n    ...\n"), mo.callout(mo.md(
+            "Ma réponse s'affiche quand mon bouton de cette étape a tourné, ou que son résultat est sauvé, et quand mes "
+            "mesures disent ce que décrit ma réponse."), kind="warn")])
+    else:
+        _n = lambda x, d=1: nombre_fr(float(x), d)
+        _g, _g5 = len(_v["graines"]), len(_v["faconne_grand_succes"])
+        _part = 100 * np.asarray(_v["ppo_part_vitesse"])
+        _sv, _rg = np.asarray(_v["survol_rap_departs"]), np.asarray(_v["regle_rap_departs"])
+        _pc = " %"
+        _sortie = mo.md(_question + f"""
+    Je propose de récompenser l'énergie que gagne la voiture. C'est ce que sait la règle d'une ligne, qui pousse dans le
+    sens du mouvement pour gonfler la vitesse. J'ajoute à chaque pas 0,99 × E(s') − E(s), où E est l'énergie mécanique
+    de la voiture rapportée à celle du sommet. Ce façonnage par un potentiel ne change pas la meilleure politique. Le
+    bonus gagné en montant est repris en descendant, donc la voiture ne peut pas l'accumuler sans atteindre le sommet.
 
-    ...
+    Au même budget, il n'aide pas. Avec {entier_fr(_v["budget"])} pas, PPO façonné n'atteint le sommet sur aucun de mes
+    200 départs, pour aucune de mes {_g} graines. Avec {entier_fr(_v["grand_budget"])} pas, il l'atteint sur
+    {score_fr(_v["faconne_grand_succes_ci"], 1, "graines")} départs sur 200, en moyenne sur {_g5} graines. Sans
+    façonnage, PPO ne l'atteint jamais avec ce budget. Sur le vrai score, son écart avec la règle vaut
+    {ecart_fr(_v["faconne_grand_moins_regle"], 1, "graines")} points, sur les mêmes départs.
+
+    Le risque est que l'agent optimise la récompense écrite, pas l'intention. J'ai essayé un bonus naïf de 3 × la
+    hauteur à chaque pas. Une politique qui garde la voiture juste avant le drapeau, sans le franchir, gagne alors
+    {score_fr(intervalle_episodes(_sv[1]), 1, "départs")} points. La règle n'en gagne que
+    {score_fr(intervalle_episodes(_rg[1]), 1, "départs")}, alors qu'elle arrive à chaque fois.
+
+    J'ai réglé cette politique sur d'autres départs, puis je l'ai notée une seule fois sur les miens. Avec le façonnage
+    par l'énergie, la règle reste devant. Elle obtient {score_fr(intervalle_episodes(_rg[2]), 1, "départs")}, contre
+    {score_fr(intervalle_episodes(_sv[2]), 1, "départs")} pour la politique qui reste sous le drapeau.
+
+    Sans changement, {entier_fr(_v["budget"])} pas ne donnent aucun signal. Sur {_g} graines, aucun épisode
+    d'entraînement n'atteint le sommet. La politique apprise ne tient compte de la vitesse que pour {_n(_part.min(), 0)}
+    à {_n(_part.max(), 0)}{_pc} des positions que j'ai testées. Des actions tirées au hasard à chaque pas n'atteignent
+    jamais le sommet. Tenues 20 pas, elles l'atteignent sur {int(_v["hasard_tenu_succes"])} départs sur 200.
+
+    La règle d'une ligne obtient {_n(_v["regle_depart0"], 0)} sur le départ de base. Sur mes 200 départs, elle obtient
+    {score_fr(_v["regle_rap"], 1, "départs")}, et arrive au sommet à chaque fois.
     """)
+    _sortie
     return
 
 
@@ -1953,20 +2676,10 @@ def _(mo):
     return
 
 
-@app.cell
-def _(mo):
-    mo.md(r"""
-    | Rubrique | Votre réponse |
-    |---|---|
-    | Problème | Maintenir un système en équilibre par une suite de décisions |
-    | Baselines sans apprentissage et leurs scores | ... |
-    | Baseline classique (table) et son score | ... |
-    | Méthode profonde retenue et pourquoi | ... |
-    | Régularité d'un essai à l'autre | ... |
-    | Le deep learning est-il justifié sur CartPole ? | ... |
-    | Dans quelle situation le serait-il clairement ? | ... |
-    | Trois questions à poser avant de proposer du renforcement à un client | ... |
-
+@app.cell(hide_code=True)
+def _(dqn_s4, ecart_fr, entier_fr, mo, nombre_fr, np, oppose, ppo_s5, regles_s2, score_fr, table_s3, voiture_s6):
+    # Je remplis la fiche de base avec mes choix faits sur mes épisodes de sélection
+    _suite = r"""
     ### Bilan de la journée
 
     Le Jour 5 ne fait pas partie du projet Usine 4.0 : ses deux TD sont rendus tels quels, complétés.
@@ -1981,7 +2694,74 @@ def _(mo):
       Aide : la classe `gymnasium.RewardWrapper` permet de transformer la récompense d'un environnement.
     - DQN surestime les valeurs, parce qu'il prend le maximum de valeurs bruitées. Le *Double DQN* corrige ce
       défaut : le réseau entraîné choisit l'action, le réseau cible lui donne sa valeur. Modifiez la boucle.
-    """)
+    """
+    _lignes = ["Baselines sans apprentissage et leurs scores", "Baseline classique (table) et son score",
+               "Méthode profonde retenue et pourquoi", "Régularité d'un essai à l'autre",
+               "Le deep learning est-il justifié sur CartPole ?", "Dans quelle situation le serait-il clairement ?",
+               "Trois questions à poser avant de proposer du renforcement à un client"]
+    _pret = all(x is not None for x in (regles_s2, table_s3, dqn_s4, ppo_s5, voiture_s6))
+    if _pret:
+        _g, _t, _d, _p, _v = regles_s2, table_s3, dqn_s4, ppo_s5, voiture_s6
+        _reg = [str(x) for x in _p["phys_reglages"]]
+        _ilong = _reg.index("longueur_x2")
+        _i25 = [round(float(k), 2) for k in _g["k_curseur"]].index(0.25)
+        _pret = (_p["ppo_pas_tient"] is not None and _p["dqn_pas_tient_eval"] is not None and str(_p["retenu"]) == "PPO"
+                 and int(_g["curseur_rap_500"][_i25]) == 200 and int(_g["chariot_h5000_tronc"]) == 50
+                 and float(_g["chariot_h500"][1]) == 500 and float(_t["moins_regle25"][2]) < 0
+                 and float(_t["moins_hasard"][1]) > 0 and float(_p["ppo_rap"][1]) == 500
+                 and float(_p["h2000_moins_chariot"][2]) < 0
+                 and float(np.asarray(_p["phys_ppo"])[_ilong][1]) == 500
+                 and float(np.asarray(_p["phys_regle25"])[_ilong][1]) == 500
+                 and float(np.asarray(_p["phys_chariot"])[_ilong][1]) == 500
+                 and _v["survol_retenu"] is not None and int(_v["survol_succes"]) == 0)
+    if _pret:
+        _n = lambda x, d=1: nombre_fr(float(x), d)
+        _s = lambda v, sur, d=1: score_fr(v, d, sur)
+        _m = lambda x: "500" if float(x) == 500 else nombre_fr(float(x), 1)
+        _graines = len(_p["graines"])
+        _reponses = [
+            f"Hasard {_s(_g['hasard_rap'], 'épisodes')}, règle de l'angle {_s(_g['angle_rap'], 'épisodes')}. Règle avec "
+            f"anticipation (k = 0,25) au plafond de 500 sur chacun de mes 200 épisodes. Sur 5 000 pas, cette règle tient "
+            f"{_s(_g['h5000'][3], 'épisodes', 0)} pas. Ma règle qui lit aussi le chariot tient 5 000 pas sur chaque épisode.",
+            f"{_s(_t['rap'], 'graines')} après {entier_fr(_t['budget'])} pas. Elle dépasse le hasard de "
+            f"{_s(_t['moins_hasard'], 'graines')} points, et reste {_s(oppose(_t['moins_regle25']), 'graines')} points sous "
+            f"la règle avec anticipation. Avec {entier_fr(5 * int(_t['budget']))} pas, {_s(_t['x5_rap'], 'graines')}.",
+            f"PPO, choisi sur mes épisodes de sélection. Il obtient 500 sur {int(_p['ppo_sel_500'])} graines sur "
+            f"{_graines}, contre {int(_p['dqn_sel_500'])} pour le réseau gardé de DQN. Il dépasse 475 pour de bon après "
+            f"{entier_fr(_p['ppo_pas_tient'])} pas en moyenne, sur {int(_p['ppo_tenants'])} graines sur {_graines}. DQN "
+            f"n'y arrive que sur {int(_p['dqn_tenants'])} graines, après {entier_fr(_p['dqn_pas_tient_eval'])} pas en "
+            f"moyenne, évaluations comprises. Sur mes épisodes de rapport, PPO obtient le plafond de 500 sur chaque graine.",
+            f"Sur mes 100 épisodes et {_graines} graines, PPO obtient 500 sur chaque graine. Le réseau gardé de DQN va de "
+            f"{_n(np.min(_d['rap_garde_par_graine']))} à {_m(np.max(_d['rap_garde_par_graine']))}, la table de "
+            f"{_n(np.min(_t['rap_par_graine']))} à {_n(np.max(_t['rap_par_graine']))}, et le dernier réseau de DQN de "
+            f"{_n(np.min(_d['rap_dernier_par_graine']))} à {_m(np.max(_d['rap_dernier_par_graine']))}.",
+            f"Non. Au plafond, les deux règles égalent PPO. Sur 2 000 pas, l'écart de PPO avec la règle avec anticipation "
+            f"vaut {ecart_fr(_p['h2000_moins_regle25'], 1, 'graines')} pas. Son écart avec ma règle qui lit aussi le "
+            f"chariot vaut {ecart_fr(_p['h2000_moins_chariot'], 1, 'graines')} pas, et cette règle ne demande aucune "
+            f"interaction.",
+            f"Quand personne ne sait écrire la règle, parce que la physique est inconnue ou que l'état est grand. Avec 20 "
+            f"nombres découpés en 8, une table aurait environ {_n(_t['q3_etats_20'] / 1e18, 2)} × 10 puissance 18 états, "
+            f"et une image de 84 × 84 pixels environ 10 puissance {entier_fr(_t['q3_log_gris'])}. La robustesse n'est pas "
+            f"la raison ici. Avec un mât deux fois plus long, les deux règles et PPO tiennent encore le plafond de 500, et "
+            f"le réseau gardé de DQN tombe à {_s(_p['phys_dqn'][_ilong], 'graines')}.",
+            f"Existe-t-il un simulateur, et est-il fidèle à la vraie machine ? Ici, un mât deux fois plus long fait tomber "
+            f"le réseau gardé de DQN de {_s(_p['phys_dqn'][0], 'graines')} à {_s(_p['phys_dqn'][_ilong], 'graines')}. Un "
+            f"expert sait-il écrire une règle, et quel score obtient-elle ? Ici, une règle de quatre termes tient 5 000 pas. "
+            f"La récompense dit-elle ce que veut le client, y compris ce qui ne doit jamais arriver ? Ici, rien ne "
+            f"demandait au chariot de rester au centre, et un bonus naïf paie une voiture qui n'arrive jamais.",
+        ]
+    else:
+        _reponses = ["..."] * len(_lignes)
+    _table = "\n".join(["    | Rubrique | Votre réponse |", "    |---|---|",
+                        "    | Problème | Maintenir un système en équilibre par une suite de décisions |"]
+                       + [f"    | {l} | {r} |" for l, r in zip(_lignes, _reponses)])
+    _contenu = [mo.md(_table + "\n")]
+    if not _pret:
+        _contenu.append(mo.callout(mo.md("Ma fiche se remplit quand mes boutons des étapes 2 à 6 ont tourné, ou que leurs "
+                                         "résultats sont sauvés, et quand mes mesures disent ce que dit ma fiche."),
+                                   kind="warn"))
+    _contenu.append(mo.md(_suite))
+    mo.vstack(_contenu)
     return
 
 
