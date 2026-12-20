@@ -1,28 +1,30 @@
 # Application au deep learning
 
-Mon dépôt de TD pour le module « Application au deep learning » (ING3, option IA, CY Tech, 2026-2027).
+J’ai regroupé ici mes sept notebooks marimo et leurs exports HTML pour le module « Application au deep learning » (ING3, option IA, CY Tech, 2026-2027).
 
-## Ce que contient ce dépôt
+## Travaux individuels
 
-Il contient mes TD du module, un notebook marimo par séance, avec leurs sorties enregistrées. Le code de `outils/` vient de l'enseignant et reste tel quel. Le projet final Usine 4.0 se fait dans un autre dépôt. Celui-ci ne garde que son sujet, dans `projet/SUJET.md`. Les consignes d'installation et de rendu de l'enseignant sont dans le [README à la racine](../README.md).
+- [TD 1 · Vision avancée et transfer learning](../tp1_vision.py) ([HTML](../__marimo__/tp1_vision.html))
+- [TD 2 · Détection et segmentation](../tp2_detection.py) ([HTML](../__marimo__/tp2_detection.html))
+- [TD 3 · Séries temporelles](../tp3_series_temporelles.py) ([HTML](../__marimo__/tp3_series_temporelles.html))
+- [TD 4 · Foundation models et IA générative](../tp4_foundation_models.py) ([HTML](../__marimo__/tp4_foundation_models.html))
+- [TD 5 · Mini-TP Git, Python et PyTorch](../tp5_git_python_pytorch.py) ([HTML](../__marimo__/tp5_git_python_pytorch.html))
+- [TD 5a · Graphes et recommandation](../tp5a_graphes.py) ([HTML](../__marimo__/tp5a_graphes.html))
+- [TD 5b · Apprentissage par renforcement](../tp5b_renforcement.py) ([HTML](../__marimo__/tp5b_renforcement.html))
 
-## Organisation
-
-![Le dépôt de l'enseignant alimente mon clone local. Je pousse mon travail vers mon dépôt privé, que l'enseignant relit.](../docs/diagrams/workflow.svg)
-
-Chaque séance, le nouveau TD arrive du dépôt de l'enseignant par le remote `prof`. Je travaille dans mon clone, puis mes commits partent sur mon dépôt privé par le remote `origin`. L'enseignant a accès à ce dépôt privé. Il note le code et aussi l'historique, ce qui explique au moins un commit par séance.
-
-## Ce que les TD préparent
-
-![Chaque TD prépare une partie du projet Usine 4.0, de la classification et de la localisation des défauts jusqu'à la mise en production, avec une partie au choix entre maintenance des pompes et défauts rares.](../docs/diagrams/roadmap.svg)
-
-Chaque TD sert de point de départ à une partie du projet. Le TD 1 lance la classification des défauts, le TD 2 leur localisation, le TD 3 la maintenance des pompes et le TD 6 la mise en production. Pour les défauts rares, je compte sur le TD 4, qui n'est pas encore publié.
+Dans le mini-TP, je compare un réseau de neurones et une régression logistique pour reconnaître les chiffres manuscrits du jeu `digits`.
 
 ## Lancer les notebooks
+
+Pour ouvrir le TD 1, je lance ces commandes à la racine du dépôt. Le [README de base](../README.md) détaille l’installation.
 
 ```bash
 uv sync --locked
 uv run marimo edit tp1_vision.py
 ```
 
-La première commande crée l'environnement avec Python 3.13 et les versions fixées par l'enseignant dans `uv.lock`. La seconde ouvre un TD dans le navigateur, depuis la racine du dépôt.
+## Schémas de début de module
+
+Mon [schéma des échanges avec le dépôt du cours](../docs/diagrams/workflow.svg) date de l’époque où ce dépôt était privé. Il est désormais public.
+
+Le [plan initial du projet Usine 4.0](../docs/diagrams/roadmap.svg) prévoyait de choisir entre les anomalies des pompes et les défauts rares de l’acier. Mon binôme et moi avons traité les deux sujets dans un dépôt distinct.
